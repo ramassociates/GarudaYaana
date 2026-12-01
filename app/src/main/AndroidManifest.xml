@@ -37,6 +37,11 @@
             android:resource="@xml/automotive_app_desc"
             tools:ignore="UnusedAttribute" />
 
+        <!-- Minimum Car API Level for Android Auto / HUR Hosts -->
+        <meta-data
+            android:name="androidx.car.app.minCarApiLevel"
+            android:value="1" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
