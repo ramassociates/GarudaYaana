@@ -1,9 +1,17 @@
 package com.example.garudayaana;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.AlertDialog;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothServerSocket;
+import android.bluetooth.BluetoothSocket;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
@@ -36,9 +44,13 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.FileProvider;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -46,12 +58,23 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Scanner;
+import java.util.Set;
+import java.util.UUID;
 
 public class MainActivity extends AppCompatActivity {
 
     private static final int PERMISSION_MASTER_CODE = 105;
     private static final String PREFS_NAME = "GarudaYaanaFleetPrefsV4";
     private static final String TEMPLATE_FILE_NAME = "garuda_yana_TEMPLATE.csv";
+
+    // Unified App Modes: CLIENT (A71 Head Unit), GPS_SENDER (Pixel 8 Pro), STANDALONE (Inbuilt GPS)
+    public static final String MODE_CLIENT = "CLIENT";
+    public static final String MODE_GPS_SENDER = "GPS_SENDER";
+    public static final String MODE_STANDALONE = "STANDALONE";
+
+    // Standard SPP UUID for Bluetooth RFCOMM GPS Bridge
+    private static final String BT_SERVICE_NAME = "GarudaYaanaGPSBridge";
+    private static final UUID BT_SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
 
     private TextView tvRunningCostPerKm, tvTodayTotalCost, tvKmReadDisplay, tvGpsNavStatus;
     private TextView tvVehicleStatus, tvLiveNetProfit, tvTargetGap, tvMinReqAvg, tvCurrentAvg;
@@ -70,6 +93,22 @@ public class MainActivity extends AppCompatActivity {
     private Location lastIdleRecordedLocation = null;
     private SharedPreferences shiftPrefs;
     private AlertDialog activeDialog = null;
+
+    // Mode & Bluetooth Engine State
+    private String currentAppMode = "";
+    private BluetoothAdapter bluetoothAdapter;
+    private volatile boolean isBtRunning = false;
+    private BluetoothServerSocket btServerSocket = null;
+    private BluetoothSocket btActiveSocket = null;
+    private OutputStream btSenderOutputStream = null;
+    private Thread btWorkerThread = null;
+    private String lastConnectedBtAddress = "";
+    private String lastConnectedBtName = "";
+    private boolean isDiscoveryReceiverRegistered = false;
+
+    private final ArrayList<BluetoothDevice> discoveredBtDevices = new ArrayList<>();
+    private final ArrayList<String> discoveredBtLabels = new ArrayList<>();
+    private ArrayAdapter<String> btScanListAdapter = null;
 
     private boolean isAppStarted = false;
     private boolean isTripStarted = false;
@@ -188,7 +227,14 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception ignored) {
         }
 
+        try {
+            BluetoothManager btManager = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+            bluetoothAdapter = btManager != null ? btManager.getAdapter() : BluetoothAdapter.getDefaultAdapter();
+        } catch (Exception ignored) {
+        }
+
         ensureDefaultPlatforms();
+        loadSavedAppMode();
 
         try {
             restoreShiftStateFromStorage();
@@ -206,10 +252,7 @@ public class MainActivity extends AppCompatActivity {
 
         try {
             if (isAppStarted) {
-                startIdlePassiveTrackingEngine();
-                if (isTripStarted) {
-                    resumeActiveTripListener();
-                }
+                startTrackingForCurrentMode();
             }
             updateWaitingTimeDisplayField();
             updateLiveDashboardMetrics();
@@ -225,12 +268,505 @@ public class MainActivity extends AppCompatActivity {
                 if (!isFinishing() && !isDestroyed()) {
                     try {
                         triggerDynamicSystemPermissionsScan();
+                        if (currentAppMode.isEmpty()) {
+                            showAppModeSelectionDialog(true);
+                        } else if (MODE_GPS_SENDER.equals(currentAppMode)) {
+                            startBluetoothGpsSenderEngine();
+                        } else if (MODE_CLIENT.equals(currentAppMode) && !lastConnectedBtAddress.isEmpty()) {
+                            connectToBluetoothGpsServer(lastConnectedBtAddress, lastConnectedBtName);
+                        }
                     } catch (Exception ignored) {
                     }
                 }
             });
         }
     }
+
+    // ==================== MODE SELECTION & BLUETOOTH BRIDGE ====================
+
+    private void loadSavedAppMode() {
+        currentAppMode = readPrefAsString("selected_app_mode", "").trim();
+        lastConnectedBtAddress = readPrefAsString("last_bt_address", "").trim();
+        lastConnectedBtName = readPrefAsString("last_bt_name", "").trim();
+    }
+
+    private void saveAppMode(String mode) {
+        currentAppMode = mode;
+        if (shiftPrefs != null) {
+            shiftPrefs.edit().putString("selected_app_mode", mode).apply();
+        }
+        refreshSystemButtonUI();
+    }
+
+    private String getModeReadableLabel() {
+        if (MODE_CLIENT.equals(currentAppMode)) return "CLIENT (External BT GPS)";
+        if (MODE_GPS_SENDER.equals(currentAppMode)) return "GPS SENDER (Pixel Source)";
+        if (MODE_STANDALONE.equals(currentAppMode)) return "STANDALONE (Inbuilt GPS)";
+        return "MODE NOT SET";
+    }
+
+    private void showAppModeSelectionDialog(boolean isInitialPrompt) {
+        dismissActiveDialogSafely();
+        AlertDialog.Builder builder = new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK);
+        builder.setTitle("Select GarudaYaana Device Mode");
+        builder.setCancelable(!isInitialPrompt);
+
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(40, 25, 40, 25);
+
+        TextView tvInfo = new TextView(this);
+        tvInfo.setText("Choose how this device will operate (You can change this anytime in Fleet Config):");
+        tvInfo.setTextColor(0xFFCFD8DC);
+        tvInfo.setPadding(0, 0, 0, 20);
+        layout.addView(tvInfo);
+
+        addConfigButton(layout, "1. Client Mode (Head Unit / A71 - External BT GPS)", 0xFF00695C, v -> {
+            dismissActiveDialogSafely();
+            stopAllLocationAndBtEngines();
+            saveAppMode(MODE_CLIENT);
+            triggerDynamicSystemPermissionsScan();
+            logToTerminal("MODE: CLIENT (External BT GPS)");
+            if (isAppStarted) startTrackingForCurrentMode();
+            showBluetoothDeviceSearchDialog();
+        });
+
+        addConfigButton(layout, "2. GPS Sender Only (Pixel 8 Pro - Send GPS via BT)", 0xFF1565C0, v -> {
+            dismissActiveDialogSafely();
+            stopAllLocationAndBtEngines();
+            saveAppMode(MODE_GPS_SENDER);
+            triggerDynamicSystemPermissionsScan();
+            logToTerminal("MODE: GPS SENDER (Pixel Source)");
+            startBluetoothGpsSenderEngine();
+        });
+
+        addConfigButton(layout, "3. Standalone Mode (Full App + Inbuilt Phone GPS)", 0xFF4527A0, v -> {
+            dismissActiveDialogSafely();
+            stopAllLocationAndBtEngines();
+            saveAppMode(MODE_STANDALONE);
+            triggerDynamicSystemPermissionsScan();
+            logToTerminal("MODE: STANDALONE (Inbuilt GPS)");
+            if (isAppStarted) startTrackingForCurrentMode();
+        });
+
+        builder.setView(layout);
+        if (!isInitialPrompt) {
+            builder.setNegativeButton("Close", (d, w) -> d.dismiss());
+        }
+        activeDialog = builder.create();
+        activeDialog.show();
+    }
+
+    private boolean hasBluetoothPermissions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                    && ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED;
+        }
+        return ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    @SuppressLint("MissingPermission")
+    private void showBluetoothDeviceSearchDialog() {
+        dismissActiveDialogSafely();
+        if (bluetoothAdapter == null) {
+            Toast.makeText(this, "Bluetooth not supported on this device.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!hasBluetoothPermissions()) {
+            triggerDynamicSystemPermissionsScan();
+            Toast.makeText(this, "Please allow Bluetooth permissions first, then search again.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!bluetoothAdapter.isEnabled()) {
+            try {
+                startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE));
+            } catch (Exception ignored) {
+            }
+            Toast.makeText(this, "Turn ON Bluetooth and open Device Search again.", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        discoveredBtDevices.clear();
+        discoveredBtLabels.clear();
+
+        Set<BluetoothDevice> pairedDevices = bluetoothAdapter.getBondedDevices();
+        if (pairedDevices != null) {
+            for (BluetoothDevice device : pairedDevices) {
+                discoveredBtDevices.add(device);
+                String name = device.getName() != null ? device.getName() : "Unknown Device";
+                discoveredBtLabels.add("[Paired] " + name + " (" + device.getAddress() + ")");
+            }
+        }
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK);
+        builder.setTitle("Search & Connect GPS Sender (Bluetooth)");
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(35, 20, 35, 20);
+
+        TextView tvHint = new TextView(this);
+        tvHint.setText("Tap your Pixel 8 Pro (running in GPS Sender Mode) from the list below, or tap Scan Nearby:");
+        tvHint.setTextColor(0xFFCFD8DC);
+        tvHint.setPadding(0, 0, 0, 12);
+        container.addView(tvHint);
+
+        btScanListAdapter = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, discoveredBtLabels) {
+            @NonNull
+            @Override
+            public View getView(int position, View convertView, @NonNull ViewGroup parent) {
+                View v = super.getView(position, convertView, parent);
+                if (v instanceof TextView) {
+                    ((TextView) v).setTextColor(0xFFFFFFFF);
+                }
+                return v;
+            }
+        };
+
+        android.widget.ListView lvDevices = new android.widget.ListView(this);
+        lvDevices.setAdapter(btScanListAdapter);
+        lvDevices.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 420));
+        lvDevices.setOnItemClickListener((parent, view, position, id) -> {
+            if (position >= 0 && position < discoveredBtDevices.size()) {
+                BluetoothDevice selected = discoveredBtDevices.get(position);
+                stopBtDiscoverySafely();
+                dismissActiveDialogSafely();
+                String devName = selected.getName() != null ? selected.getName() : "Pixel GPS";
+                connectToBluetoothGpsServer(selected.getAddress(), devName);
+            }
+        });
+        container.addView(lvDevices);
+
+        Button btnScan = new Button(this);
+        btnScan.setText("Scan Nearby Devices");
+        btnScan.setBackgroundTintList(ColorStateList.valueOf(0xFF00838F));
+        btnScan.setTextColor(0xFFFFFFFF);
+        btnScan.setOnClickListener(v -> startBtDiscoveryScan());
+        container.addView(btnScan);
+
+        builder.setView(container);
+        builder.setNegativeButton("Close", (d, w) -> {
+            stopBtDiscoverySafely();
+            d.dismiss();
+        });
+        activeDialog = builder.create();
+        activeDialog.setOnDismissListener(d -> stopBtDiscoverySafely());
+        activeDialog.show();
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startBtDiscoveryScan() {
+        if (bluetoothAdapter == null || !hasBluetoothPermissions()) return;
+        try {
+            if (!isDiscoveryReceiverRegistered) {
+                IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_FOUND);
+                registerReceiver(btDiscoveryReceiver, filter);
+                isDiscoveryReceiverRegistered = true;
+            }
+            if (bluetoothAdapter.isDiscovering()) {
+                bluetoothAdapter.cancelDiscovery();
+            }
+            bluetoothAdapter.startDiscovery();
+            Toast.makeText(this, "Scanning for nearby Bluetooth devices...", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Scan error: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void stopBtDiscoverySafely() {
+        try {
+            if (bluetoothAdapter != null && hasBluetoothPermissions() && bluetoothAdapter.isDiscovering()) {
+                bluetoothAdapter.cancelDiscovery();
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (isDiscoveryReceiverRegistered) {
+                unregisterReceiver(btDiscoveryReceiver);
+                isDiscoveryReceiverRegistered = false;
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private final BroadcastReceiver btDiscoveryReceiver = new BroadcastReceiver() {
+        @SuppressLint("MissingPermission")
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (BluetoothDevice.ACTION_FOUND.equals(intent.getAction())) {
+                BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                if (device != null && device.getAddress() != null) {
+                    for (BluetoothDevice existing : discoveredBtDevices) {
+                        if (device.getAddress().equals(existing.getAddress())) return;
+                    }
+                    discoveredBtDevices.add(device);
+                    String name = device.getName() != null ? device.getName() : "Nearby Device";
+                    discoveredBtLabels.add("[Found] " + name + " (" + device.getAddress() + ")");
+                    if (btScanListAdapter != null) {
+                        btScanListAdapter.notifyDataSetChanged();
+                    }
+                }
+            }
+        }
+    };
+
+    @SuppressLint("MissingPermission")
+    private void connectToBluetoothGpsServer(final String macAddress, final String deviceName) {
+        stopBluetoothEngineOnly();
+        if (bluetoothAdapter == null || !hasBluetoothPermissions() || macAddress == null || macAddress.isEmpty()) {
+            return;
+        }
+
+        lastConnectedBtAddress = macAddress;
+        lastConnectedBtName = deviceName;
+        if (shiftPrefs != null) {
+            shiftPrefs.edit()
+                    .putString("last_bt_address", macAddress)
+                    .putString("last_bt_name", deviceName)
+                    .apply();
+        }
+
+        isBtRunning = true;
+        updateGpsStatusBanner("BT GPS: Connecting to " + deviceName + "...", 0xFFFFAB40);
+        logToTerminal("BT CLIENT: Connecting to " + deviceName);
+
+        btWorkerThread = new Thread(() -> {
+            while (isBtRunning && MODE_CLIENT.equals(currentAppMode)) {
+                try {
+                    if (bluetoothAdapter.isDiscovering()) {
+                        bluetoothAdapter.cancelDiscovery();
+                    }
+                    BluetoothDevice remoteDevice = bluetoothAdapter.getRemoteDevice(macAddress);
+                    btActiveSocket = remoteDevice.createRfcommSocketToServiceRecord(BT_SPP_UUID);
+                    btActiveSocket.connect();
+
+                    runOnUiThread(() -> {
+                        updateGpsStatusBanner("BT GPS CONNECTED: " + deviceName, 0xFF00E676);
+                        logToTerminal("BT GPS LINKED: " + deviceName);
+                        Toast.makeText(MainActivity.this, "Connected to GPS: " + deviceName, Toast.LENGTH_SHORT).show();
+                    });
+
+                    BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(btActiveSocket.getInputStream(), StandardCharsets.UTF_8));
+                    String line;
+                    while (isBtRunning && (line = reader.readLine()) != null) {
+                        parseAndFeedExternalBtGpsLine(line);
+                    }
+                } catch (Exception e) {
+                    closeBtSocketsSilently();
+                    if (isBtRunning) {
+                        runOnUiThread(() -> updateGpsStatusBanner("BT GPS: Retrying " + deviceName + "...", 0xFFFF5252));
+                        try {
+                            Thread.sleep(3500);
+                        } catch (InterruptedException ie) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        btWorkerThread.start();
+    }
+
+    private void parseAndFeedExternalBtGpsLine(String line) {
+        // Expected packet format: GYGPS,lat,lon,speed,accuracy
+        if (line == null || !line.startsWith("GYGPS,")) return;
+        try {
+            String[] parts = line.trim().split(",");
+            if (parts.length >= 4) {
+                double lat = Double.parseDouble(parts[1]);
+                double lon = Double.parseDouble(parts[2]);
+                float speed = Float.parseFloat(parts[3]);
+                float acc = parts.length >= 5 ? Float.parseFloat(parts[4]) : 5.0f;
+
+                Location externalLoc = new Location("BLUETOOTH_EXTERNAL_GPS");
+                externalLoc.setLatitude(lat);
+                externalLoc.setLongitude(lon);
+                externalLoc.setSpeed(speed);
+                externalLoc.setAccuracy(acc);
+                externalLoc.setTime(System.currentTimeMillis());
+
+                runOnUiThread(() -> {
+                    if (!isAppStarted) {
+                        updateGpsStatusBanner(
+                                String.format(Locale.US, "BT GPS READY: %.4f,%.4f (Press App Start)", lat, lon),
+                                0xFF00E676);
+                    } else {
+                        processLiveLocationTelemetry(externalLoc, isTripStarted);
+                    }
+                });
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startBluetoothGpsSenderEngine() {
+        stopAllLocationAndBtEngines();
+        if (bluetoothAdapter == null) {
+            Toast.makeText(this, "Bluetooth unavailable on this phone.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!hasBluetoothPermissions()) {
+            triggerDynamicSystemPermissionsScan();
+            Toast.makeText(this, "Grant Location & Bluetooth permissions for GPS Sender.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!bluetoothAdapter.isEnabled()) {
+            try {
+                startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE));
+            } catch (Exception ignored) {
+            }
+            return;
+        }
+
+        isBtRunning = true;
+        updateGpsStatusBanner("GPS SENDER: Waiting for A71 Client...", 0xFF40C4FF);
+        logToTerminal("GPS SENDER READY: Waiting for Client...");
+
+        // Start high-accuracy local GPS listener on Pixel 8 Pro to broadcast coordinates
+        try {
+            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                    && locationManager != null) {
+                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1500, 1, senderGpsListener);
+                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 4000, 3, senderGpsListener);
+            }
+        } catch (Exception ignored) {
+        }
+
+        btWorkerThread = new Thread(() -> {
+            while (isBtRunning && MODE_GPS_SENDER.equals(currentAppMode)) {
+                try {
+                    btServerSocket = bluetoothAdapter.listenUsingRfcommWithServiceRecord(BT_SERVICE_NAME, BT_SPP_UUID);
+                    BluetoothSocket accepted = btServerSocket.accept();
+                    if (accepted != null) {
+                        btActiveSocket = accepted;
+                        btSenderOutputStream = accepted.getOutputStream();
+                        String clientName = accepted.getRemoteDevice() != null && accepted.getRemoteDevice().getName() != null
+                                ? accepted.getRemoteDevice().getName() : "Client Head Unit";
+                        runOnUiThread(() -> {
+                            updateGpsStatusBanner("GPS SENDING -> " + clientName, 0xFF00E676);
+                            logToTerminal("CLIENT CONNECTED: " + clientName);
+                            Toast.makeText(MainActivity.this, "Sending GPS to " + clientName, Toast.LENGTH_SHORT).show();
+                        });
+
+                        // Keep connection alive until client disconnects
+                        while (isBtRunning && btActiveSocket != null && btActiveSocket.isConnected()) {
+                            Thread.sleep(2000);
+                        }
+                    }
+                } catch (Exception e) {
+                    btSenderOutputStream = null;
+                    closeBtSocketsSilently();
+                    if (isBtRunning) {
+                        runOnUiThread(() -> updateGpsStatusBanner("GPS SENDER: Waiting for Client...", 0xFFFFAB40));
+                        try {
+                            Thread.sleep(2000);
+                        } catch (InterruptedException ie) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        btWorkerThread.start();
+    }
+
+    private final LocationListener senderGpsListener = new LocationListener() {
+        @Override
+        public void onLocationChanged(@NonNull Location loc) {
+            if (!MODE_GPS_SENDER.equals(currentAppMode)) return;
+            double lat = loc.getLatitude();
+            double lon = loc.getLongitude();
+            float speed = loc.getSpeed();
+            float acc = loc.getAccuracy();
+
+            String payload = String.format(Locale.US, "GYGPS,%.6f,%.6f,%.2f,%.1f
+", lat, lon, speed, acc);
+            OutputStream out = btSenderOutputStream;
+            if (out != null) {
+                new Thread(() -> {
+                    try {
+                        out.write(payload.getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                    } catch (Exception e) {
+                        btSenderOutputStream = null;
+                        closeBtSocketsSilently();
+                    }
+                }).start();
+                updateGpsStatusBanner(String.format(Locale.US, "SENDING GPS: %.4f,%.4f", lat, lon), 0xFF00E676);
+            } else {
+                updateGpsStatusBanner(String.format(Locale.US, "GPS LOCKED (No Client): %.4f,%.4f", lat, lon), 0xFF40C4FF);
+            }
+        }
+
+        @Override public void onProviderDisabled(@NonNull String p) {}
+        @Override public void onProviderEnabled(@NonNull String p) {}
+    };
+
+    private void updateGpsStatusBanner(String text, int colorHex) {
+        if (tvGpsNavStatus != null) {
+            tvGpsNavStatus.setTextColor(colorHex);
+            tvGpsNavStatus.setText(text);
+        }
+    }
+
+    private void closeBtSocketsSilently() {
+        try {
+            if (btActiveSocket != null) btActiveSocket.close();
+        } catch (Exception ignored) {
+        }
+        btActiveSocket = null;
+        try {
+            if (btServerSocket != null) btServerSocket.close();
+        } catch (Exception ignored) {
+        }
+        btServerSocket = null;
+    }
+
+    private void stopBluetoothEngineOnly() {
+        isBtRunning = false;
+        btSenderOutputStream = null;
+        closeBtSocketsSilently();
+        if (btWorkerThread != null) {
+            try {
+                btWorkerThread.interrupt();
+            } catch (Exception ignored) {
+            }
+            btWorkerThread = null;
+        }
+    }
+
+    private void stopAllLocationAndBtEngines() {
+        stopBluetoothEngineOnly();
+        try {
+            if (locationManager != null) {
+                if (locationListener != null) locationManager.removeUpdates(locationListener);
+                locationManager.removeUpdates(passiveIdleListener);
+                locationManager.removeUpdates(senderGpsListener);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void startTrackingForCurrentMode() {
+        if (MODE_GPS_SENDER.equals(currentAppMode)) {
+            startBluetoothGpsSenderEngine();
+        } else if (MODE_CLIENT.equals(currentAppMode)) {
+            if (!lastConnectedBtAddress.isEmpty() && !isBtRunning) {
+                connectToBluetoothGpsServer(lastConnectedBtAddress, lastConnectedBtName);
+            } else if (lastConnectedBtAddress.isEmpty()) {
+                showBluetoothDeviceSearchDialog();
+            }
+        } else {
+            startIdlePassiveTrackingEngine();
+            if (isTripStarted) {
+                resumeActiveTripListener();
+            }
+        }
+    }
+
+    // ==================== EXISTING FLEET & UI LOGIC ====================
 
     private void ensureDefaultPlatforms() {
         if (speechPlatformsList.isEmpty()) {
@@ -354,6 +890,16 @@ public class MainActivity extends AppCompatActivity {
             if (b != null) b.setTextColor(0xFFFFFFFF);
         }
 
+        if (tvGpsNavStatus != null) {
+            tvGpsNavStatus.setOnClickListener(v -> {
+                if (MODE_CLIENT.equals(currentAppMode)) {
+                    showBluetoothDeviceSearchDialog();
+                } else {
+                    showAppModeSelectionDialog(false);
+                }
+            });
+        }
+
         TextWatcher tripCalcWatcher = new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
@@ -377,6 +923,21 @@ public class MainActivity extends AppCompatActivity {
         if (btnAppToggle != null) {
             btnAppToggle.setOnClickListener(v -> {
                 try {
+                    if (currentAppMode.isEmpty()) {
+                        showAppModeSelectionDialog(true);
+                        return;
+                    }
+                    if (MODE_GPS_SENDER.equals(currentAppMode)) {
+                        if (!isBtRunning) {
+                            startBluetoothGpsSenderEngine();
+                        } else {
+                            stopAllLocationAndBtEngines();
+                            updateGpsStatusBanner("GPS SENDER STOPPED", 0xFFFF5252);
+                            logToTerminal("GPS SENDER STOPPED");
+                        }
+                        refreshSystemButtonUI();
+                        return;
+                    }
                     if (regNumber.isEmpty()) {
                         setInMemoryDefaultProfile();
                     }
@@ -455,6 +1016,7 @@ public class MainActivity extends AppCompatActivity {
         if (btnExitApp != null) {
             btnExitApp.setOnClickListener(v -> {
                 dismissActiveDialogSafely();
+                stopAllLocationAndBtEngines();
                 try {
                     saveAdvancedProfileToCSV();
                     persistShiftStateToStorage();
@@ -578,8 +1140,23 @@ public class MainActivity extends AppCompatActivity {
     private void triggerDynamicSystemPermissionsScan() {
         try {
             ArrayList<String> perms = new ArrayList<>();
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                perms.add(Manifest.permission.ACCESS_FINE_LOCATION);
+            // Only request device GPS permission if NOT in Client Mode (A71 has no GPS)
+            if (!MODE_CLIENT.equals(currentAppMode)) {
+                if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                    perms.add(Manifest.permission.ACCESS_FINE_LOCATION);
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                    perms.add(Manifest.permission.BLUETOOTH_CONNECT);
+                }
+                if (ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
+                    perms.add(Manifest.permission.BLUETOOTH_SCAN);
+                }
+            } else {
+                if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                    perms.add(Manifest.permission.ACCESS_FINE_LOCATION);
+                }
             }
             if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
                 if (ActivityCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
@@ -634,8 +1211,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void writeDefaultTemplateCsv(File targetFile) {
-        String header = "RegNumber,VehicleName,VehicleType,Ownership,FuelCap,FuelType,FuelRate,ExShowroom,VehicleOdoBaseline,MaxRangeKm,BalanceInHand,InsAmt,InsExp,TaxAmt,TaxExp,PolAmt,PolExp,DepPct,BatDate,FuelMarker,AppsList,SerializedExpenses,TyreCount,TyreUnitPrice,TyreLifeKm,DailyNetTarget\n";
-        String defaultRow = "KL01DEMO01,Demo WagonR CNG,Cab-CNG,Commercial,9.0,CNG,92.0,750000.0,45000.0,210.0,5000.0,24000.0,31/12/2027,8000.0,31/12/2027,500.0,30/06/2027,10,01/01/2026,45000.0,UBER;RAPIDO;KERALA SAVARI;DIRECT,Cab EMI#14500.0#Monthly|Mobile & Data#600.0#Monthly|Routine Service#1500.0#Monthly,5,5500.0,30000.0,2000.0\n";
+        String header = "RegNumber,VehicleName,VehicleType,Ownership,FuelCap,FuelType,FuelRate,ExShowroom,VehicleOdoBaseline,MaxRangeKm,BalanceInHand,InsAmt,InsExp,TaxAmt,TaxExp,PolAmt,PolExp,DepPct,BatDate,FuelMarker,AppsList,SerializedExpenses,TyreCount,TyreUnitPrice,TyreLifeKm,DailyNetTarget
+";
+        String defaultRow = "KL01DEMO01,Demo WagonR CNG,Cab-CNG,Commercial,9.0,CNG,92.0,750000.0,45000.0,210.0,5000.0,24000.0,31/12/2027,8000.0,31/12/2027,500.0,30/06/2027,10,01/01/2026,45000.0,UBER;RAPIDO;KERALA SAVARI;DIRECT,Cab EMI#14500.0#Monthly|Mobile & Data#600.0#Monthly|Routine Service#1500.0#Monthly,5,5500.0,30000.0,2000.0
+";
         try (FileOutputStream fos = new FileOutputStream(targetFile, false)) {
             fos.write((header + defaultRow).getBytes());
         } catch (Exception ignored) {
@@ -868,7 +1447,7 @@ public class MainActivity extends AppCompatActivity {
                 lastMoveTimestamp = System.currentTimeMillis();
 
                 saveAdvancedProfileToCSV();
-                startIdlePassiveTrackingEngine();
+                startTrackingForCurrentMode();
                 updateLiveDashboardMetrics();
                 persistShiftStateToStorage();
                 refreshSystemButtonUI();
@@ -1087,15 +1666,18 @@ public class MainActivity extends AppCompatActivity {
 
         if (tvRange1to3 != null) {
             tvRange1to3.setTextColor(0xFFFFFFFF);
-            tvRange1to3.setText(String.format(Locale.US, "1-3 km (₹%.2f/km)\nMin Cost: ₹%.0f–%.0f", costPerKm, min1to3, max1to3));
+            tvRange1to3.setText(String.format(Locale.US, "1-3 km (₹%.2f/km)
+Min Cost: ₹%.0f–%.0f", costPerKm, min1to3, max1to3));
         }
         if (tvRange4to6 != null) {
             tvRange4to6.setTextColor(0xFFFFFFFF);
-            tvRange4to6.setText(String.format(Locale.US, "4-6 km (₹%.2f/km)\nMin Cost: ₹%.0f–%.0f", costPerKm, min4to6, max4to6));
+            tvRange4to6.setText(String.format(Locale.US, "4-6 km (₹%.2f/km)
+Min Cost: ₹%.0f–%.0f", costPerKm, min4to6, max4to6));
         }
         if (tvRange7to10 != null) {
             tvRange7to10.setTextColor(0xFFFFFFFF);
-            tvRange7to10.setText(String.format(Locale.US, "7-10 km (₹%.2f/km)\nMin Cost: ₹%.0f–%.0f", costPerKm, min7to10, max7to10));
+            tvRange7to10.setText(String.format(Locale.US, "7-10 km (₹%.2f/km)
+Min Cost: ₹%.0f–%.0f", costPerKm, min7to10, max7to10));
         }
     }
 
@@ -1143,7 +1725,7 @@ public class MainActivity extends AppCompatActivity {
     private void showCentralConfigLandingMenu() {
         dismissActiveDialogSafely();
         AlertDialog.Builder builder = new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK);
-        builder.setTitle("GarudaYaana: Fleet Config & Logs");
+        builder.setTitle("GarudaYaana: Fleet Config & Mode");
 
         ScrollView scroll = new ScrollView(this);
         LinearLayout mainLayout = new LinearLayout(this);
@@ -1151,6 +1733,10 @@ public class MainActivity extends AppCompatActivity {
         mainLayout.setPadding(40, 25, 40, 25);
         scroll.addView(mainLayout);
 
+        addConfigButton(mainLayout, "0. Device Mode: " + getModeReadableLabel(), 0xFF004D40, v -> showAppModeSelectionDialog(false));
+        if (MODE_CLIENT.equals(currentAppMode)) {
+            addConfigButton(mainLayout, "0B. Search & Connect BT GPS Sender (Pixel)", 0xFF0277BD, v -> showBluetoothDeviceSearchDialog());
+        }
         addConfigButton(mainLayout, "1. Configure Vehicle (Reg, Odo, Tank, Taxes)", 0xFF006064, v -> showVehicleManagerWizard(false));
         addConfigButton(mainLayout, "2. Add New Fleet Vehicle (New CSV Log)", 0xFF00838F, v -> showVehicleManagerWizard(true));
         addConfigButton(mainLayout, "3. Fixed Expenses & EMIs (30-Day Split)", 0xFF388E3C, v -> showExpensesManagerWizard());
@@ -1555,7 +2141,8 @@ public class MainActivity extends AppCompatActivity {
         File targetFile = new File(getStorageDirectory(), "garuda_yana_" + regNumber + ".csv");
         String timestamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(new Date());
         double liveOdo = vehicleOdoBaseline + getTotalShiftKm();
-        String dataLine = "LOG_EVENT," + timestamp + "," + regNumber + "," + appLabel + "," + value + "," + liveOdo + "," + getTotalShiftKm() + "," + getRealTimeRunningCostPerKm() + "\n";
+        String dataLine = "LOG_EVENT," + timestamp + "," + regNumber + "," + appLabel + "," + value + "," + liveOdo + "," + getTotalShiftKm() + "," + getRealTimeRunningCostPerKm() + "
+";
         try (FileOutputStream fos = new FileOutputStream(targetFile, true)) {
             fos.write(dataLine.getBytes());
         } catch (Exception ignored) {
@@ -1566,7 +2153,8 @@ public class MainActivity extends AppCompatActivity {
         if (regNumber.isEmpty()) return;
         File targetFile = new File(getStorageDirectory(), "garuda_yana_" + regNumber + ".csv");
         String timestamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(new Date());
-        String dataLine = categoryHeader + "," + timestamp + "," + latitude + "," + longitude + "," + (vehicleOdoBaseline + getTotalShiftKm()) + "\n";
+        String dataLine = categoryHeader + "," + timestamp + "," + latitude + "," + longitude + "," + (vehicleOdoBaseline + getTotalShiftKm()) + "
+";
         try (FileOutputStream fos = new FileOutputStream(targetFile, true)) {
             fos.write(dataLine.getBytes());
         } catch (Exception ignored) {
@@ -1599,7 +2187,8 @@ public class MainActivity extends AppCompatActivity {
         if (regNumber.isEmpty()) return;
         File targetFile = new File(getStorageDirectory(), "garuda_yana_" + regNumber + ".csv");
         StringBuilder csv = new StringBuilder();
-        csv.append("RegNumber,VehicleName,VehicleType,Ownership,FuelCap,FuelType,FuelRate,ExShowroom,VehicleOdoBaseline,MaxRangeKm,BalanceInHand,InsAmt,InsExp,TaxAmt,TaxExp,PolAmt,PolExp,DepPct,BatDate,FuelMarker,AppsList,SerializedExpenses,TyreCount,TyreUnitPrice,TyreLifeKm,DailyNetTarget\n");
+        csv.append("RegNumber,VehicleName,VehicleType,Ownership,FuelCap,FuelType,FuelRate,ExShowroom,VehicleOdoBaseline,MaxRangeKm,BalanceInHand,InsAmt,InsExp,TaxAmt,TaxExp,PolAmt,PolExp,DepPct,BatDate,FuelMarker,AppsList,SerializedExpenses,TyreCount,TyreUnitPrice,TyreLifeKm,DailyNetTarget
+");
         csv.append(regNumber).append(",").append(vehicleName).append(",").append(vehicleType).append(",").append(ownership).append(",")
                 .append(fuelCapacity).append(",").append(fuelType).append(",").append(fuelRatePerUnit).append(",").append(exShowroomPrice).append(",")
                 .append(vehicleOdoBaseline + getTotalShiftKm()).append(",").append(maxExpectedRangeKm).append(",").append(balanceInHandNow).append(",")
@@ -1611,7 +2200,8 @@ public class MainActivity extends AppCompatActivity {
         for (CustomExpense exp : expenseFleetList) csv.append(exp.name).append("#").append(exp.amount).append("#").append(exp.period).append("|");
         csv.append(expenseFleetList.isEmpty() ? "EMPTY," : ",");
         csv.append(tyreCount).append(",").append(tyreUnitPrice).append(",").append(tyreReplacementKm).append(",")
-                .append(dailyNetIncomeGoal).append("\n");
+                .append(dailyNetIncomeGoal).append("
+");
 
         try (FileOutputStream fos = new FileOutputStream(targetFile, false)) {
             fos.write(csv.toString().getBytes());
@@ -1659,7 +2249,7 @@ public class MainActivity extends AppCompatActivity {
                     if (tokens.length >= 22) {
                         String rawExpenses = tokens[21].trim();
                         if (!rawExpenses.equals("EMPTY") && !rawExpenses.isEmpty()) {
-                            for (String item : rawExpenses.split("\\|")) {
+                            for (String item : rawExpenses.split("\|")) {
                                 String[] sub = item.split("#");
                                 if (sub.length >= 3) {
                                     expenseFleetList.add(new CustomExpense(sub[0], parseDoubleSafe(sub[1], 0.0), sub[2]));
@@ -1806,10 +2396,13 @@ public class MainActivity extends AppCompatActivity {
         persistShiftStateToStorage();
         logToTerminal("TRIP START");
         refreshSystemButtonUI();
-        resumeActiveTripListener();
+        if (!MODE_CLIENT.equals(currentAppMode)) {
+            resumeActiveTripListener();
+        }
     }
 
     private void resumeActiveTripListener() {
+        if (MODE_CLIENT.equals(currentAppMode)) return;
         try {
             if (locationManager != null && locationListener != null) {
                 locationManager.removeUpdates(locationListener);
@@ -1839,6 +2432,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void startIdlePassiveTrackingEngine() {
+        if (MODE_CLIENT.equals(currentAppMode)) return;
         try {
             if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED && locationManager != null) {
                 locationManager.removeUpdates(passiveIdleListener);
@@ -1872,10 +2466,11 @@ public class MainActivity extends AppCompatActivity {
             double lat = location.getLatitude();
             double lon = location.getLongitude();
             String locStamp = String.format(Locale.US, "%.4f,%.4f", lat, lon);
+            String srcTag = MODE_CLIENT.equals(currentAppMode) ? "BT-GPS: " : "GPS: ";
 
             if (tvGpsNavStatus != null) {
-                tvGpsNavStatus.setTextColor(0xFFFFFFFF);
-                tvGpsNavStatus.setText("GPS: " + locStamp + (isInsideActiveTrip ? " [TRIP]" : " [IDLE]"));
+                tvGpsNavStatus.setTextColor(0xFF00E676);
+                tvGpsNavStatus.setText(srcTag + locStamp + (isInsideActiveTrip ? " [TRIP]" : " [IDLE]"));
             }
 
             if (previousLocation != null) {
@@ -1894,7 +2489,7 @@ public class MainActivity extends AppCompatActivity {
                 }
             } else {
                 previousLocation = location;
-                logToTerminal("GPS:" + locStamp);
+                logToTerminal(srcTag + locStamp);
             }
 
             if (lastIdleRecordedLocation == null) {
@@ -1932,7 +2527,14 @@ public class MainActivity extends AppCompatActivity {
             if (btnAppToggle != null && btnTripToggle != null) {
                 btnAppToggle.setTextColor(0xFFFFFFFF);
                 btnTripToggle.setTextColor(0xFFFFFFFF);
-                if (isAppStarted) {
+
+                if (MODE_GPS_SENDER.equals(currentAppMode)) {
+                    btnAppToggle.setText(isBtRunning ? "Stop GPS Sender" : "Start GPS Sender");
+                    btnAppToggle.setBackgroundTintList(ColorStateList.valueOf(isBtRunning ? 0xFFCC0000 : 0xFF1565C0));
+                    btnTripToggle.setEnabled(false);
+                    btnTripToggle.setAlpha(0.4f);
+                    btnTripToggle.setText("SENDER MODE");
+                } else if (isAppStarted) {
                     btnAppToggle.setText("App Stop");
                     btnAppToggle.setBackgroundTintList(ColorStateList.valueOf(0xFFCC0000));
                     btnTripToggle.setEnabled(true);
@@ -1943,17 +2545,23 @@ public class MainActivity extends AppCompatActivity {
                     btnTripToggle.setEnabled(false);
                     btnTripToggle.setAlpha(0.4f);
                 }
-                if (isTripStarted) {
-                    btnTripToggle.setText("TRIP STOP");
-                    btnTripToggle.setBackgroundTintList(ColorStateList.valueOf(0xFFFF3300));
-                } else {
-                    btnTripToggle.setText("TRIP START");
-                    btnTripToggle.setBackgroundTintList(ColorStateList.valueOf(0xFFFF8C00));
+
+                if (!MODE_GPS_SENDER.equals(currentAppMode)) {
+                    if (isTripStarted) {
+                        btnTripToggle.setText("TRIP STOP");
+                        btnTripToggle.setBackgroundTintList(ColorStateList.valueOf(0xFFFF3300));
+                    } else {
+                        btnTripToggle.setText("TRIP START");
+                        btnTripToggle.setBackgroundTintList(ColorStateList.valueOf(0xFFFF8C00));
+                    }
                 }
             }
-            if (tvVehicleStatus != null && !regNumber.isEmpty()) {
-                tvVehicleStatus.setText("LIVE METER | " + regNumber);
-                tvVehicleStatus.setTextColor(isAppStarted ? 0xFF00E676 : 0xFFFFFFFF);
+            if (tvVehicleStatus != null) {
+                String modeTag = MODE_CLIENT.equals(currentAppMode) ? " [BT-CLIENT]"
+                        : (MODE_GPS_SENDER.equals(currentAppMode) ? " [GPS-SENDER]" : "");
+                String label = !regNumber.isEmpty() ? ("LIVE METER | " + regNumber + modeTag) : ("GARUDAYAANA" + modeTag);
+                tvVehicleStatus.setText(label);
+                tvVehicleStatus.setTextColor((isAppStarted || isBtRunning) ? 0xFF00E676 : 0xFFFFFFFF);
             }
         } catch (Exception ignored) {
         }
@@ -1989,13 +2597,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         dismissActiveDialogSafely();
-        try {
-            if (locationManager != null) {
-                if (locationListener != null) locationManager.removeUpdates(locationListener);
-                locationManager.removeUpdates(passiveIdleListener);
-            }
-        } catch (Exception ignored) {
-        }
+        stopBtDiscoverySafely();
+        stopAllLocationAndBtEngines();
         super.onDestroy();
     }
 }
