@@ -37,6 +37,7 @@ dependencies {
     implementation(libs.appcompat)
     implementation(libs.constraintlayout)
     implementation(libs.material)
+    implementation("androidx.car.app:app:1.7.0")
     implementation("com.squareup.okhttp3:okhttp:5.3.2")
     testImplementation(libs.junit)
     androidTestImplementation(libs.espresso.core)
