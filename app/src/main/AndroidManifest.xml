@@ -7,6 +7,16 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
 
+    <!-- Bluetooth Permissions for Pixel 8 Pro (GPS Sender) <-> Galaxy A71 (Client) -->
+    <uses-permission android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="31" />
+
     <!-- Storage & All-Files Permissions for Fleet CSV Logs & Backups -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
@@ -20,9 +30,6 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- Android Auto Car App Permission -->
-    <uses-permission android:name="androidx.car.app.ACCESS_TEMPLATES" />
-
     <application
         android:allowBackup="true"
         android:label="GarudaYaana"
@@ -30,17 +37,6 @@
         android:theme="@style/Theme.AppCompat.DayNight.NoActionBar"
         android:requestLegacyExternalStorage="true"
         tools:targetApi="31">
-
-        <!-- Android Auto Metadata -->
-        <meta-data
-            android:name="com.android.automotive"
-            android:resource="@xml/automotive_app_desc"
-            tools:ignore="UnusedAttribute" />
-
-        <!-- Minimum Car API Level for Android Auto / HUR Hosts -->
-        <meta-data
-            android:name="androidx.car.app.minCarApiLevel"
-            android:value="1" />
 
         <activity
             android:name=".MainActivity"
@@ -51,16 +47,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <!-- Android Auto CarAppService -->
-        <service
-            android:name=".GarudaYaanaCarAppService"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="androidx.car.app.CarAppService" />
-                <category android:name="androidx.car.app.category.POI" />
-            </intent-filter>
-        </service>
 
         <!-- FileProvider for Sharing Fleet CSV Reports Safely -->
         <provider
