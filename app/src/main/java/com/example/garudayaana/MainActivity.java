@@ -1,23 +1,860 @@
-package com.example.tripoverlay;
+package com.example.garudayaana;
 
-import android.app.Activity;
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
+import android.widget.Toast;
 
-public class MainActivity extends Activity {
+import androidx.annotation.NonNull;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.FileProvider;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends AppCompatActivity {
+
+    private static final String PREFS_NAME = "GarudaYaanaFleetPrefsV4";
+    private static final String MODE_UNSET = "UNSET";
+    private static final String MODE_SENDER = "SENDER";
+    private static final String MODE_RECEIVER = "RECEIVER";
+
+    private static final int DEFAULT_PORT = 8085;
+    private static final long SEND_INTERVAL_MS = 1500L;
+    private static final int REQ_LOCATION_PERM = 3001;
+
+    // Existing CSV file: strictly read-only to preserve user data untouched
+    private static final String READONLY_CSV_NAME = "garudayana_vehicle_cost.csv";
+
+    private SharedPreferences prefs;
+    private String deviceRole = MODE_UNSET;
+
+    // Common / Role UI
+    private TextView tvVehicleStatus;
+    private TextView tvGpsNavStatus;
+    private TextView tvRunningCostPerKm;
+    private TextView tvTodayTotalCost;
+    private TextView tvKmReadDisplay;
+    private TextView tvCurrentAvg;
+
+    private Spinner spnQuickPlatform;
+    private EditText etTotalRevenueInput;
+    private Button btnUpdateRevenue;
+
+    private TextView tvOdoMeter;
+    private TextView tvTotalDist;
+    private TextView tvMinReqAvg;
+    private TextView tvWaitTime;
+    private TextView tvDryRun;
+    private TextView tvEarnings;
+    private TextView tvAvgFuelCons;
+    private TextView tvAvailFuel;
+
+    private TextView tvFlashOfferGuide;
+    private Spinner spnPassDuration;
+    private EditText etPlatformPassCost;
+    private EditText etTripKmCheck;
+    private EditText etFlashFareCheck;
+    private Button btnCalcPlatformTrip;
+    private TextView tvFlashFareResult;
+    private TextView tvRange1to3;
+    private TextView tvRange4to6;
+    private TextView tvRange7to10;
+
+    private TextView tvPlatformFeasibility;
+    private TextView tvLiveNetProfit;
+    private TextView tvTargetGap;
+
+    private Button btnAppToggle;
+    private Button btnTripToggle;
+    private Button btnExitApp;
+    private Button btnVehicleConfig;
+    private Button btnSubPlan;
+    private Button btnExpense;
+    private Button btnTips;
+    private Button btnShareCSV;
+    private TextView tvTerminalLog;
+    private ScrollView svTerminal;
+
+    // Sender (Pixel) state
+    private LocationManager locationManager;
+    private Location lastSenderLocation;
+    private double senderSessionKm = 0.0;
+    private String senderTargetIp = "192.168.43.1";
+    private int senderTargetPort = DEFAULT_PORT;
+    private final ExecutorService senderExecutor = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private Runnable senderLoopRunnable;
+
+    // Receiver (Samsung / Head Unit) state
+    private final ExecutorService receiverExecutor = Executors.newSingleThreadExecutor();
+    private volatile boolean isReceiverServerRunning = false;
+    private ServerSocket receiverServerSocket;
+    private double lastRemoteKm = 0.0;
+    private double readOnlyCsvCostPerKm = 6.50;
+
+    private final LocationListener senderLocationListener = new LocationListener() {
+        @Override
+        public void onLocationChanged(@NonNull Location location) {
+            if (lastSenderLocation != null && location.hasAccuracy() && location.getAccuracy() <= 50f) {
+                float deltaMeters = lastSenderLocation.distanceTo(location);
+                if (deltaMeters >= 2.0f) {
+                    senderSessionKm += (deltaMeters / 1000.0);
+                }
+            }
+            lastSenderLocation = location;
+            appendTerminal("GPS: " + String.format(Locale.US, "%.4f,%.4f | %.2fkm",
+                    location.getLatitude(), location.getLongitude(), senderSessionKm));
+            refreshUi();
+        }
+
+        @Override
+        public void onProviderEnabled(@NonNull String provider) { }
+
+        @Override
+        public void onProviderDisabled(@NonNull String provider) {
+            appendTerminal("GPS provider disabled");
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
 
-        TextView tv = new TextView(this);
-        tv.setText("App Opened OK");
-        tv.setTextColor(Color.WHITE);
-        tv.setTextSize(22f);
-        tv.setBackgroundColor(Color.parseColor("#0F172A"));
-        tv.setPadding(40, 80, 40, 40);
+        bindViews();
+        setupSpinnersAndButtons();
+        loadReadOnlyCsvCost();
 
-        setContentView(tv);
+        deviceRole = prefs.getString("deviceRole", MODE_UNSET);
+        if (MODE_UNSET.equals(deviceRole)) {
+            promptRoleSelectionDialog();
+        } else {
+            activateRoleRuntime();
+        }
+    }
+
+    private void bindViews() {
+        try {
+            setContentView(R.layout.activity_main);
+        } catch (Exception e) {
+            // Fallback programmatic root if XML view fails
+            ScrollView sv = new ScrollView(this);
+            LinearLayout ll = new LinearLayout(this);
+            ll.setOrientation(LinearLayout.VERTICAL);
+            sv.addView(ll);
+            setContentView(sv);
+        }
+
+        tvVehicleStatus = findViewById(R.id.tvVehicleStatus);
+        tvGpsNavStatus = findViewById(R.id.tvGpsNavStatus);
+        tvRunningCostPerKm = findViewById(R.id.tvRunningCostPerKm);
+        tvTodayTotalCost = findViewById(R.id.tvTodayTotalCost);
+        tvKmReadDisplay = findViewById(R.id.tvKmReadDisplay);
+        tvCurrentAvg = findViewById(R.id.tvCurrentAvg);
+
+        spnQuickPlatform = findViewById(R.id.spnQuickPlatform);
+        etTotalRevenueInput = findViewById(R.id.etTotalRevenueInput);
+        btnUpdateRevenue = findViewById(R.id.btnUpdateRevenue);
+
+        tvOdoMeter = findViewById(R.id.tvOdoMeter);
+        tvTotalDist = findViewById(R.id.tvTotalDist);
+        tvMinReqAvg = findViewById(R.id.tvMinReqAvg);
+        tvWaitTime = findViewById(R.id.tvWaitTime);
+        tvDryRun = findViewById(R.id.tvDryRun);
+        tvEarnings = findViewById(R.id.tvEarnings);
+        tvAvgFuelCons = findViewById(R.id.tvAvgFuelCons);
+        tvAvailFuel = findViewById(R.id.tvAvailFuel);
+
+        tvFlashOfferGuide = findViewById(R.id.tvFlashOfferGuide);
+        spnPassDuration = findViewById(R.id.spnPassDuration);
+        etPlatformPassCost = findViewById(R.id.etPlatformPassCost);
+        etTripKmCheck = findViewById(R.id.etTripKmCheck);
+        etFlashFareCheck = findViewById(R.id.etFlashFareCheck);
+        btnCalcPlatformTrip = findViewById(R.id.btnCalcPlatformTrip);
+        tvFlashFareResult = findViewById(R.id.tvFlashFareResult);
+        tvRange1to3 = findViewById(R.id.tvRange1to3);
+        tvRange4to6 = findViewById(R.id.tvRange4to6);
+        tvRange7to10 = findViewById(R.id.tvRange7to10);
+
+        tvPlatformFeasibility = findViewById(R.id.tvPlatformFeasibility);
+        tvLiveNetProfit = findViewById(R.id.tvLiveNetProfit);
+        tvTargetGap = findViewById(R.id.tvTargetGap);
+
+        btnAppToggle = findViewById(R.id.btnAppToggle);
+        btnTripToggle = findViewById(R.id.btnTripToggle);
+        btnExitApp = findViewById(R.id.btnExitApp);
+        btnVehicleConfig = findViewById(R.id.btnVehicleConfig);
+        btnSubPlan = findViewById(R.id.btnSubPlan);
+        btnExpense = findViewById(R.id.btnExpense);
+        btnTips = findViewById(R.id.btnTips);
+        btnShareCSV = findViewById(R.id.btnShareCSV);
+        tvTerminalLog = findViewById(R.id.tvTerminalLog);
+        svTerminal = findViewById(R.id.svTerminal);
+    }
+
+    private void promptRoleSelectionDialog() {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this);
+        builder.setTitle("Select Device Role");
+        builder.setMessage("Run this device as SENDER (GPS -> Receiver) or RECEIVER (Display & File/CSV)?");
+        builder.setCancelable(false);
+
+        builder.setPositiveButton("SENDER (GPS)", (dialog, which) -> {
+            deviceRole = MODE_SENDER;
+            prefs.edit().putString("deviceRole", MODE_SENDER).apply();
+            showSenderTargetDialog();
+        });
+
+        builder.setNegativeButton("RECEIVER (Display)", (dialog, which) -> {
+            deviceRole = MODE_RECEIVER;
+            prefs.edit().putString("deviceRole", MODE_RECEIVER).apply();
+            activateRoleRuntime();
+        });
+
+        builder.show();
+    }
+
+    private void showSenderTargetDialog() {
+        senderTargetIp = prefs.getString("senderTargetIp", "192.168.43.1");
+        senderTargetPort = prefs.getInt("senderTargetPort", DEFAULT_PORT);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = dp(16);
+        box.setPadding(p, p, p, p);
+
+        EditText etIp = new EditText(this);
+        etIp.setHint("Receiver IP (e.g. 192.168.43.10)");
+        etIp.setText(senderTargetIp);
+        box.addView(etIp);
+
+        EditText etPort = new EditText(this);
+        etPort.setHint("Port (8085)");
+        etPort.setInputType(InputType.TYPE_CLASS_NUMBER);
+        etPort.setText(String.valueOf(senderTargetPort));
+        box.addView(etPort);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Sender Target Config")
+                .setView(box)
+                .setCancelable(false)
+                .setPositiveButton("Start Sender", (d, w) -> {
+                    String ip = etIp.getText().toString().trim();
+                    if (!ip.isEmpty()) {
+                        senderTargetIp = ip;
+                    }
+                    try {
+                        senderTargetPort = Integer.parseInt(etPort.getText().toString().trim());
+                    } catch (Exception ignored) {
+                        senderTargetPort = DEFAULT_PORT;
+                    }
+                    prefs.edit()
+                            .putString("senderTargetIp", senderTargetIp)
+                            .putInt("senderTargetPort", senderTargetPort)
+                            .apply();
+                    activateRoleRuntime();
+                })
+                .show();
+    }
+
+    private void activateRoleRuntime() {
+        if (MODE_SENDER.equals(deviceRole)) {
+            startSenderMode();
+        } else {
+            startReceiverMode();
+        }
+        refreshUi();
+    }
+
+    private void startSenderMode() {
+        appendTerminal("ROLE: SENDER -> " + senderTargetIp + ":" + senderTargetPort);
+        requestLocationPermissions();
+        startLocationUpdatesSafe();
+
+        if (senderLoopRunnable != null) {
+            mainHandler.removeCallbacks(senderLoopRunnable);
+        }
+        senderLoopRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (!MODE_SENDER.equals(deviceRole)) return;
+                postLocationToReceiverAsync(lastSenderLocation, senderSessionKm);
+                mainHandler.postDelayed(this, SEND_INTERVAL_MS);
+            }
+        };
+        mainHandler.post(senderLoopRunnable);
+    }
+
+    private void startReceiverMode() {
+        appendTerminal("ROLE: RECEIVER (Port " + DEFAULT_PORT + ")");
+        if (isReceiverServerRunning) return;
+        isReceiverServerRunning = true;
+
+        receiverExecutor.execute(() -> {
+            try {
+                receiverServerSocket = new ServerSocket();
+                receiverServerSocket.setReuseAddress(true);
+                receiverServerSocket.bind(new InetSocketAddress(DEFAULT_PORT));
+
+                while (isReceiverServerRunning && !receiverServerSocket.isClosed()) {
+                    try (Socket client = receiverServerSocket.accept()) {
+                        BufferedReader in = new BufferedReader(
+                                new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
+                        String line;
+                        int contentLength = 0;
+                        while ((line = in.readLine()) != null && !line.isEmpty()) {
+                            if (line.toLowerCase(Locale.US).startsWith("content-length:")) {
+                                try {
+                                    contentLength = Integer.parseInt(line.split(":")[1].trim());
+                                } catch (Exception ignored) { }
+                            }
+                        }
+
+                        StringBuilder body = new StringBuilder();
+                        if (contentLength > 0) {
+                            char[] buf = new char[contentLength];
+                            int total = 0;
+                            while (total < contentLength) {
+                                int r = in.read(buf, total, contentLength - total);
+                                if (r == -1) break;
+                                total += r;
+                            }
+                            body.append(buf, 0, total);
+                        }
+
+                        processIncomingLocationPayload(body.toString());
+
+                        String jsonOk = "{\"ok\":true}";
+                        byte[] bytes = jsonOk.getBytes(StandardCharsets.UTF_8);
+                        String resp = "HTTP/1.1 200 OK\r\n"
+                                + "Content-Type: application/json\r\n"
+                                + "Content-Length: " + bytes.length + "\r\n"
+                                + "Connection: close\r\n\r\n"
+                                + jsonOk;
+                        OutputStream os = client.getOutputStream();
+                        os.write(resp.getBytes(StandardCharsets.UTF_8));
+                        os.flush();
+                    } catch (Exception ignored) { }
+                }
+            } catch (Exception e) {
+                appendTerminal("Server err: " + e.getMessage());
+            }
+        });
+    }
+
+    private void postLocationToReceiverAsync(Location loc, double distKm) {
+        senderExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("ts", System.currentTimeMillis());
+                payload.put("total_km", distKm);
+                if (loc != null) {
+                    payload.put("lat", loc.getLatitude());
+                    payload.put("lon", loc.getLongitude());
+                    payload.put("speed_kmh", loc.getSpeed() * 3.6f);
+                } else {
+                    payload.put("lat", 0.0);
+                    payload.put("lon", 0.0);
+                    payload.put("speed_kmh", 0.0);
+                }
+
+                byte[] raw = payload.toString().getBytes(StandardCharsets.UTF_8);
+                URL url = new URL("http://" + senderTargetIp + ":" + senderTargetPort + "/gps");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(1200);
+                conn.setReadTimeout(1200);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                conn.setFixedLengthStreamingMode(raw.length);
+
+                try (OutputStream out = conn.getOutputStream()) {
+                    out.write(raw);
+                }
+                int code = conn.getResponseCode();
+                mainHandler.post(() -> {
+                    if (tvGpsNavStatus != null) {
+                        tvGpsNavStatus.setText(code >= 200 && code < 300 ? "TX: OK" : "TX: " + code);
+                    }
+                });
+            } catch (Exception e) {
+                mainHandler.post(() -> {
+                    if (tvGpsNavStatus != null) {
+                        tvGpsNavStatus.setText("TX: WAIT");
+                    }
+                });
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private void processIncomingLocationPayload(String rawJson) {
+        if (rawJson == null || rawJson.trim().isEmpty()) return;
+        try {
+            JSONObject obj = new JSONObject(rawJson);
+            double incomingKm = obj.optDouble("total_km", lastRemoteKm);
+            double deltaKm = (incomingKm >= lastRemoteKm) ? (incomingKm - lastRemoteKm) : incomingKm;
+            lastRemoteKm = incomingKm;
+
+            boolean isAppStarted = "true".equalsIgnoreCase(prefs.getString("isAppStarted", "false"));
+            boolean isTripStarted = "true".equalsIgnoreCase(prefs.getString("isTripStarted", "false"));
+
+            double accKm = parseDouble(prefs.getString("accumulatedDistanceKm", "0.0"), 0.0);
+            double dryKm = parseDouble(prefs.getString("dryRunDistanceKm", "0.0"), 0.0);
+
+            if (isAppStarted && deltaKm > 0) {
+                if (isTripStarted) {
+                    accKm += deltaKm;
+                } else {
+                    dryKm += deltaKm;
+                }
+                prefs.edit()
+                        .putString("accumulatedDistanceKm", String.format(Locale.US, "%.4f", accKm))
+                        .putString("dryRunDistanceKm", String.format(Locale.US, "%.4f", dryKm))
+                        .apply();
+            }
+
+            mainHandler.post(() -> {
+                if (tvGpsNavStatus != null) {
+                    tvGpsNavStatus.setText("RX: LIVE");
+                }
+                refreshUi();
+            });
+        } catch (Exception ignored) { }
+    }
+
+    /**
+     * Reads existing CSV strictly in read-only mode without modifying its contents.
+     */
+    private void loadReadOnlyCsvCost() {
+        File[] files = new File[]{
+                new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), READONLY_CSV_NAME),
+                new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), READONLY_CSV_NAME),
+                new File(getExternalFilesDir(null), READONLY_CSV_NAME)
+        };
+
+        for (File f : files) {
+            if (f != null && f.exists() && f.canRead()) {
+                try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+                    String line;
+                    String lastDataRow = null;
+                    while ((line = br.readLine()) != null) {
+                        String t = line.trim();
+                        if (!t.isEmpty() && !t.toLowerCase(Locale.US).startsWith("date")
+                                && !t.toLowerCase(Locale.US).startsWith("timestamp")) {
+                            lastDataRow = t;
+                        }
+                    }
+                    if (lastDataRow != null) {
+                        String[] cols = lastDataRow.split(",");
+                        for (int i = cols.length - 1; i >= 0; i--) {
+                            String cleaned = cols[i].replaceAll("[^0-9.]", "").trim();
+                            if (!cleaned.isEmpty()) {
+                                double val = parseDouble(cleaned, -1.0);
+                                if (val > 0.5 && val < 250.0) {
+                                    readOnlyCsvCostPerKm = val;
+                                    appendTerminal("CSV read-only cost: ₹" + val + "/km");
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) { }
+            }
+        }
+    }
+
+    private void setupSpinnersAndButtons() {
+        if (spnQuickPlatform != null) {
+            String[] platforms = {"Uber", "Rapido", "Kerala Savari", "Direct"};
+            ArrayAdapter<String> pAdapter = new ArrayAdapter<>(
+                    this, android.R.layout.simple_spinner_item, platforms);
+            pAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+            spnQuickPlatform.setAdapter(pAdapter);
+        }
+
+        if (spnPassDuration != null) {
+            String[] packs = {"4H Pack", "6H Pack", "8H Pack", "24H Pack"};
+            ArrayAdapter<String> dAdapter = new ArrayAdapter<>(
+                    this, android.R.layout.simple_spinner_item, packs);
+            dAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+            spnPassDuration.setAdapter(dAdapter);
+        }
+
+        if (btnAppToggle != null) {
+            btnAppToggle.setOnClickListener(v -> {
+                boolean active = "true".equalsIgnoreCase(prefs.getString("isAppStarted", "false"));
+                prefs.edit().putString("isAppStarted", active ? "false" : "true").apply();
+                appendTerminal(active ? "Shift STOPPED" : "Shift STARTED");
+                refreshUi();
+            });
+        }
+
+        if (btnTripToggle != null) {
+            btnTripToggle.setOnClickListener(v -> {
+                boolean onTrip = "true".equalsIgnoreCase(prefs.getString("isTripStarted", "false"));
+                prefs.edit().putString("isTripStarted", onTrip ? "false" : "true").apply();
+                appendTerminal(onTrip ? "Trip ENDED" : "Trip STARTED");
+                refreshUi();
+            });
+        }
+
+        if (btnUpdateRevenue != null) {
+            btnUpdateRevenue.setOnClickListener(v -> {
+                if (etTotalRevenueInput == null) return;
+                double addAmt = parseDouble(etTotalRevenueInput.getText().toString(), 0.0);
+                double curEarn = parseDouble(prefs.getString("dailyEarningsSum", "0.0"), 0.0);
+                prefs.edit().putString("dailyEarningsSum",
+                        String.format(Locale.US, "%.2f", curEarn + addAmt)).apply();
+                etTotalRevenueInput.setText("");
+                refreshUi();
+            });
+        }
+
+        if (btnExpense != null) {
+            btnExpense.setOnClickListener(v -> showSingleValueInputDialog("Add Today Expense (₹)",
+                    "0", val -> {
+                        double curExp = parseDouble(prefs.getString("dailySpotExpenses", "0.0"), 0.0);
+                        prefs.edit().putString("dailySpotExpenses",
+                                String.format(Locale.US, "%.2f", curExp + val)).apply();
+                        refreshUi();
+                    }));
+        }
+
+        if (btnTips != null) {
+            btnTips.setOnClickListener(v -> showSingleValueInputDialog("Add Tip / Bonus (₹)",
+                    "0", val -> {
+                        double curEarn = parseDouble(prefs.getString("dailyEarningsSum", "0.0"), 0.0);
+                        prefs.edit().putString("dailyEarningsSum",
+                                String.format(Locale.US, "%.2f", curEarn + val)).apply();
+                        refreshUi();
+                    }));
+        }
+
+        if (btnVehicleConfig != null) {
+            btnVehicleConfig.setOnClickListener(v -> showVehicleConfigDialog());
+        }
+
+        if (btnSubPlan != null) {
+            btnSubPlan.setOnClickListener(v -> showRoleSwitchDialog());
+        }
+
+        if (btnCalcPlatformTrip != null) {
+            btnCalcPlatformTrip.setOnClickListener(v -> refreshUi());
+        }
+
+        if (btnShareCSV != null) {
+            btnShareCSV.setOnClickListener(v -> shareReadOnlyCsvIfExists());
+        }
+
+        if (btnExitApp != null) {
+            btnExitApp.setOnClickListener(v -> finishAffinity());
+        }
+    }
+
+    private void showRoleSwitchDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle("Switch Role / Mode")
+                .setMessage("Current role: " + deviceRole)
+                .setPositiveButton("Use as SENDER", (d, w) -> {
+                    deviceRole = MODE_SENDER;
+                    prefs.edit().putString("deviceRole", MODE_SENDER).apply();
+                    showSenderTargetDialog();
+                })
+                .setNegativeButton("Use as RECEIVER", (d, w) -> {
+                    stopSenderUpdatesSafe();
+                    deviceRole = MODE_RECEIVER;
+                    prefs.edit().putString("deviceRole", MODE_RECEIVER).apply();
+                    activateRoleRuntime();
+                })
+                .show();
+    }
+
+    private void showVehicleConfigDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = dp(16);
+        box.setPadding(p, p, p, p);
+
+        EditText etOdo = new EditText(this);
+        etOdo.setHint("Odometer Baseline (km)");
+        etOdo.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        etOdo.setText(prefs.getString("vehicleOdoBaseline", "45000.0"));
+        box.addView(etOdo);
+
+        EditText etVehCost = new EditText(this);
+        etVehCost.setHint("Vehicle Cost (₹)");
+        etVehCost.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        etVehCost.setText(prefs.getString("vehicleCostAmount", "850000"));
+        box.addView(etVehCost);
+
+        EditText etMonthlyTarget = new EditText(this);
+        etMonthlyTarget.setHint("Monthly Income Target (₹)");
+        etMonthlyTarget.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        etMonthlyTarget.setText(prefs.getString("monthlyIncomeTarget", "45000"));
+        box.addView(etMonthlyTarget);
+
+        EditText etDailyKmTarget = new EditText(this);
+        etDailyKmTarget.setHint("Daily Target KM (e.g. 120)");
+        etDailyKmTarget.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        etDailyKmTarget.setText(prefs.getString("dailyTargetKm", "120"));
+        box.addView(etDailyKmTarget);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Vehicle & Income Target")
+                .setView(box)
+                .setPositiveButton("Save", (d, w) -> {
+                    prefs.edit()
+                            .putString("vehicleOdoBaseline", etOdo.getText().toString().trim())
+                            .putString("vehicleCostAmount", etVehCost.getText().toString().trim())
+                            .putString("monthlyIncomeTarget", etMonthlyTarget.getText().toString().trim())
+                            .putString("dailyTargetKm", etDailyKmTarget.getText().toString().trim())
+                            .apply();
+                    refreshUi();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private interface DoubleCallback {
+        void onValue(double val);
+    }
+
+    private void showSingleValueInputDialog(String title, String defaultText, DoubleCallback cb) {
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        input.setText(defaultText);
+
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(input)
+                .setPositiveButton("OK", (d, w) -> cb.onValue(parseDouble(input.getText().toString(), 0.0)))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void shareReadOnlyCsvIfExists() {
+        File csvFile = new File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                READONLY_CSV_NAME);
+        if (!csvFile.exists()) {
+            csvFile = new File(getExternalFilesDir(null), READONLY_CSV_NAME);
+        }
+        if (!csvFile.exists()) {
+            Toast.makeText(this, "CSV not found (read-only)", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", csvFile);
+            Intent intent = new Intent(Intent.ACTION_SEND);
+            intent.setType("text/csv");
+            intent.putExtra(Intent.EXTRA_STREAM, uri);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(intent, "Share CSV"));
+        } catch (Exception e) {
+            Toast.makeText(this, "Share failed", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void refreshUi() {
+        double accKm = parseDouble(prefs.getString("accumulatedDistanceKm", "0.0"), 0.0);
+        double dryKm = parseDouble(prefs.getString("dryRunDistanceKm", "0.0"), 0.0);
+        double shiftKm = MODE_SENDER.equals(deviceRole) ? senderSessionKm : (accKm + dryKm);
+
+        double odoBase = parseDouble(prefs.getString("vehicleOdoBaseline", "45000.0"), 45000.0);
+        double liveOdo = odoBase + shiftKm;
+
+        double vehicleCost = parseDouble(prefs.getString("vehicleCostAmount", "850000"), 850000.0);
+        double monthlyTarget = parseDouble(prefs.getString("monthlyIncomeTarget", "45000"), 45000.0);
+        double dailyTargetKm = Math.max(1.0, parseDouble(prefs.getString("dailyTargetKm", "120"), 120.0));
+        double spotExp = parseDouble(prefs.getString("dailySpotExpenses", "0.0"), 0.0);
+        double earnings = parseDouble(prefs.getString("dailyEarningsSum", "0.0"), 0.0);
+
+        double dailyIncomeGoal = monthlyTarget / 26.0;
+        double incomePerKm = dailyIncomeGoal / dailyTargetKm;
+        double rateWithIncome = readOnlyCsvCostPerKm + incomePerKm;
+        double todayCumulativeCost = shiftKm * readOnlyCsvCostPerKm;
+
+        if (tvVehicleStatus != null) {
+            tvVehicleStatus.setText("ROLE: " + deviceRole + " | VEH: ₹" + String.format(Locale.US, "%.0f", vehicleCost));
+        }
+        if (tvRunningCostPerKm != null) {
+            tvRunningCostPerKm.setText(String.format(Locale.US,
+                    "COST: ₹%.2f/km | GOAL: ₹%.2f/km", readOnlyCsvCostPerKm, rateWithIncome));
+        }
+        if (tvTodayTotalCost != null) {
+            tvTodayTotalCost.setText(String.format(Locale.US,
+                    "TODAY COST: ₹%.2f", todayCumulativeCost));
+        }
+        if (tvKmReadDisplay != null) {
+            tvKmReadDisplay.setText(String.format(Locale.US,
+                    "KM: %.2f | ODO: %.1f", shiftKm, liveOdo));
+        }
+        if (tvCurrentAvg != null) {
+            tvCurrentAvg.setText(String.format(Locale.US,
+                    "Goal/km: ₹%.2f", rateWithIncome));
+        }
+
+        if (tvOdoMeter != null) tvOdoMeter.setText(String.format(Locale.US, "Odo: %.1f", liveOdo));
+        if (tvTotalDist != null) tvTotalDist.setText(String.format(Locale.US, "Km: %.2f", shiftKm));
+        if (tvMinReqAvg != null) tvMinReqAvg.setText(String.format(Locale.US, "Run Cost: ₹%.2f", todayCumulativeCost));
+        if (tvDryRun != null) tvDryRun.setText(String.format(Locale.US, "Dry: %.1f", dryKm));
+        if (tvEarnings != null) tvEarnings.setText(String.format(Locale.US, "Inc: ₹%.0f", earnings));
+        if (tvAvgFuelCons != null) tvAvgFuelCons.setText(String.format(Locale.US, "CSV Cost: ₹%.2f/km", readOnlyCsvCostPerKm));
+        if (tvAvailFuel != null) tvAvailFuel.setText(String.format(Locale.US, "Spot Exp: ₹%.0f", spotExp));
+
+        double packCost = etPlatformPassCost != null ? parseDouble(etPlatformPassCost.getText().toString(), 0.0) : 0.0;
+        double tripKm = etTripKmCheck != null ? parseDouble(etTripKmCheck.getText().toString(), 0.0) : 0.0;
+        double fareVal = etFlashFareCheck != null ? parseDouble(etFlashFareCheck.getText().toString(), 0.0) : 0.0;
+
+        if (tvFlashOfferGuide != null) {
+            tvFlashOfferGuide.setText(String.format(Locale.US,
+                    "ACTUAL: ₹%.2f/km | WITH INCOME: ₹%.2f/km | TODAY TOTAL: ₹%.2f",
+                    readOnlyCsvCostPerKm, rateWithIncome, todayCumulativeCost));
+        }
+
+        if (tvFlashFareResult != null) {
+            double estTripCost = tripKm * readOnlyCsvCostPerKm;
+            double estNet = fareVal - estTripCost - packCost;
+            tvFlashFareResult.setText(String.format(Locale.US,
+                    "Trip Cost: ₹%.1f | Net (after cost & pack): ₹%.1f", estTripCost, estNet));
+        }
+
+        if (tvRange1to3 != null) {
+            tvRange1to3.setText(String.format(Locale.US, "1-3 km
+Cost: ₹%.0f–%.0f",
+                    1 * rateWithIncome, 3 * rateWithIncome));
+        }
+        if (tvRange4to6 != null) {
+            tvRange4to6.setText(String.format(Locale.US, "4-6 km
+Cost: ₹%.0f–%.0f",
+                    4 * rateWithIncome, 6 * rateWithIncome));
+        }
+        if (tvRange7to10 != null) {
+            tvRange7to10.setText(String.format(Locale.US, "7-10 km
+Cost: ₹%.0f–%.0f",
+                    7 * rateWithIncome, 10 * rateWithIncome));
+        }
+    }
+
+    private void requestLocationPermissions() {
+        List<String> needed = new ArrayList<>();
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        }
+        if (!needed.isEmpty()) {
+            ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), REQ_LOCATION_PERM);
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startLocationUpdatesSafe() {
+        if (locationManager == null) return;
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        try {
+            locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 1.0f, senderLocationListener);
+        } catch (Exception ignored) { }
+    }
+
+    private void stopSenderUpdatesSafe() {
+        if (senderLoopRunnable != null) {
+            mainHandler.removeCallbacks(senderLoopRunnable);
+        }
+        if (locationManager != null) {
+            try {
+                locationManager.removeUpdates(senderLocationListener);
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private void appendTerminal(String msg) {
+        String ts = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
+        mainHandler.post(() -> {
+            if (tvTerminalLog != null) {
+                tvTerminalLog.append(ts + " " + msg + "\n");
+                if (svTerminal != null) {
+                    svTerminal.post(() -> svTerminal.fullScroll(View.FOCUS_DOWN));
+                }
+            }
+        });
+    }
+
+    private double parseDouble(String s, double fallback) {
+        if (s == null || s.trim().isEmpty()) return fallback;
+        try {
+            double v = Double.parseDouble(s.trim().replace(",", ""));
+            return Double.isFinite(v) ? v : fallback;
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopSenderUpdatesSafe();
+        isReceiverServerRunning = false;
+        try {
+            if (receiverServerSocket != null) receiverServerSocket.close();
+        } catch (Exception ignored) { }
+        senderExecutor.shutdownNow();
+        receiverExecutor.shutdownNow();
+        super.onDestroy();
+    }
+
+    private int dp(int val) {
+        return Math.round(val * getResources().getDisplayMetrics().density);
     }
 }
