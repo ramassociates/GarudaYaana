@@ -71,13 +71,11 @@ public class MainActivity extends AppCompatActivity {
     private static final long SEND_INTERVAL_MS = 1500L;
     private static final int REQ_LOCATION_PERM = 3001;
 
-    // Existing CSV file: strictly read-only to preserve user data untouched
     private static final String READONLY_CSV_NAME = "garudayana_vehicle_cost.csv";
 
     private SharedPreferences prefs;
     private String deviceRole = MODE_UNSET;
 
-    // Receiver full dashboard UI views
     private TextView tvVehicleStatus;
     private TextView tvGpsNavStatus;
     private TextView tvRunningCostPerKm;
@@ -124,11 +122,9 @@ public class MainActivity extends AppCompatActivity {
     private TextView tvTerminalLog;
     private ScrollView svTerminal;
 
-    // Sender minimal command-only views
     private TextView tvSenderCommandOutput;
     private ScrollView svSenderCommand;
 
-    // Sender (Pixel) state
     private LocationManager locationManager;
     private Location lastSenderLocation;
     private double senderSessionKm = 0.0;
@@ -140,7 +136,6 @@ public class MainActivity extends AppCompatActivity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private Runnable senderLoopRunnable;
 
-    // Receiver (Samsung / Tablet / Head Unit) state
     private String receiverGpsSource = GPS_SOURCE_INBUILT;
     private Location lastLocalReceiverLocation;
     private final ExecutorService receiverExecutor = Executors.newSingleThreadExecutor();
@@ -257,9 +252,6 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /**
-     * Lightweight command-window-only layout for SENDER device (low UI load, auto-starts GPS stream).
-     */
     private void buildSenderCommandOnlyUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -542,17 +534,12 @@ public class MainActivity extends AppCompatActivity {
 
                         processIncomingLocationPayload(body.toString(), remoteIp);
 
-                        String jsonOk = "{"ok":true}";
+                        String jsonOk = "{\"ok\":true}";
                         byte[] bytes = jsonOk.getBytes(StandardCharsets.UTF_8);
-                        String resp = "HTTP/1.1 200 OK
-"
-                                + "Content-Type: application/json
-"
-                                + "Content-Length: " + bytes.length + "
-"
-                                + "Connection: close
-
-"
+                        String resp = "HTTP/1.1 200 OK\r\n"
+                                + "Content-Type: application/json\r\n"
+                                + "Content-Length: " + bytes.length + "\r\n"
+                                + "Connection: close\r\n\r\n"
                                 + jsonOk;
                         OutputStream os = client.getOutputStream();
                         os.write(resp.getBytes(StandardCharsets.UTF_8));
@@ -667,9 +654,6 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception ignored) { }
     }
 
-    /**
-     * Reads existing CSV strictly in read-only mode without modifying its contents.
-     */
     private void loadReadOnlyCsvCost() {
         File[] files = new File[]{
                 new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), READONLY_CSV_NAME),
@@ -799,9 +783,7 @@ public class MainActivity extends AppCompatActivity {
     private void showRoleSwitchDialog() {
         new AlertDialog.Builder(this)
                 .setTitle("Switch Role / GPS Source")
-                .setMessage("Role: " + deviceRole + "
-IP: " + getDeviceIpAddress() + "
-MAC: " + getDeviceMacAddress())
+                .setMessage("Role: " + deviceRole + "\nIP: " + getDeviceIpAddress() + "\nMAC: " + getDeviceMacAddress())
                 .setPositiveButton("Use as SENDER (Cmd Only)", (d, w) -> {
                     deviceRole = MODE_SENDER;
                     prefs.edit().putString("deviceRole", MODE_SENDER).apply();
