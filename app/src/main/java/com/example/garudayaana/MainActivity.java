@@ -766,18 +766,15 @@ public class MainActivity extends AppCompatActivity {
         }
 
         if (tvRange1to3 != null) {
-            tvRange1to3.setText(String.format(Locale.US, "1-3 km
-Cost: ₹%.0f–%.0f",
+            tvRange1to3.setText(String.format(Locale.US, "1-3 km\nCost: ₹%.0f-%.0f",
                     1 * rateWithIncome, 3 * rateWithIncome));
         }
         if (tvRange4to6 != null) {
-            tvRange4to6.setText(String.format(Locale.US, "4-6 km
-Cost: ₹%.0f–%.0f",
+            tvRange4to6.setText(String.format(Locale.US, "4-6 km\nCost: ₹%.0f-%.0f",
                     4 * rateWithIncome, 6 * rateWithIncome));
         }
         if (tvRange7to10 != null) {
-            tvRange7to10.setText(String.format(Locale.US, "7-10 km
-Cost: ₹%.0f–%.0f",
+            tvRange7to10.setText(String.format(Locale.US, "7-10 km\nCost: ₹%.0f-%.0f",
                     7 * rateWithIncome, 10 * rateWithIncome));
         }
     }
