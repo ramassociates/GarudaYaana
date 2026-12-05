@@ -282,6 +282,14 @@ public class MainActivity extends AppCompatActivity {
         btnSwitch.setOnClickListener(v -> showRoleSwitchDialog());
         topRow.addView(btnSwitch);
 
+        Button btnEditTarget = new Button(this);
+        btnEditTarget.setText("TGT / Mask");
+        btnEditTarget.setTextSize(11f);
+        btnEditTarget.setBackgroundColor(Color.parseColor("#0F766E"));
+        btnEditTarget.setTextColor(Color.WHITE);
+        btnEditTarget.setOnClickListener(v -> showTargetAndMaskDialog());
+        topRow.addView(btnEditTarget);
+
         root.addView(topRow);
 
         svSenderCommand = new ScrollView(this);
@@ -380,19 +388,32 @@ public class MainActivity extends AppCompatActivity {
         builder.show();
     }
 
-    private void showSenderTargetDialog() {
-        senderTargetIp = prefs.getString("senderTargetIp", "192.168.43.50");
+    private String customSubnetMask = "255.255.255.0";
+
+    private void showTargetAndMaskDialog() {
+        senderTargetIp = prefs.getString("senderTargetIp", senderTargetIp);
         senderTargetPort = prefs.getInt("senderTargetPort", DEFAULT_PORT);
+        customSubnetMask = prefs.getString("customSubnetMask", "255.255.255.0");
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         int p = dp(16);
         box.setPadding(p, p, p, p);
 
+        TextView tvInfo = new TextView(this);
+        tvInfo.setText("Live DHCP IP: " + getDeviceIpAddress() + " | Port: " + DEFAULT_PORT);
+        tvInfo.setPadding(0, 0, 0, dp(8));
+        box.addView(tvInfo);
+
         EditText etIp = new EditText(this);
-        etIp.setHint("Receiver IP (Auto-handshake updates this)");
+        etIp.setHint("Target IP (e.g. 10.248.214.1)");
         etIp.setText(senderTargetIp);
         box.addView(etIp);
+
+        EditText etMask = new EditText(this);
+        etMask.setHint("Subnet Mask (e.g. 255.255.255.0)");
+        etMask.setText(customSubnetMask);
+        box.addView(etMask);
 
         EditText etPort = new EditText(this);
         etPort.setHint("Port (8085)");
@@ -401,13 +422,16 @@ public class MainActivity extends AppCompatActivity {
         box.addView(etPort);
 
         new AlertDialog.Builder(this)
-                .setTitle("Sender Target Config")
+                .setTitle("Target IP & Subnet Mask")
                 .setView(box)
-                .setCancelable(false)
-                .setPositiveButton("Start Auto Stream", (d, w) -> {
+                .setPositiveButton("Save & Apply", (d, w) -> {
                     String ip = etIp.getText().toString().trim();
-                    if (!ip.isEmpty()) {
+                    String mask = etMask.getText().toString().trim();
+                    if (isValidIpv4(ip)) {
                         senderTargetIp = ip;
+                    }
+                    if (isValidIpv4(mask)) {
+                        customSubnetMask = mask;
                     }
                     try {
                         senderTargetPort = Integer.parseInt(etPort.getText().toString().trim());
@@ -417,10 +441,17 @@ public class MainActivity extends AppCompatActivity {
                     isHandshakeSynced = false;
                     prefs.edit()
                             .putString("senderTargetIp", senderTargetIp)
+                            .putString("customSubnetMask", customSubnetMask)
                             .putInt("senderTargetPort", senderTargetPort)
                             .apply();
-                    activateRoleRuntime();
+                    appendTerminal("UPDATED -> TGT_IP:" + senderTargetIp + " | MASK:" + customSubnetMask + " | PORT:" + senderTargetPort);
+                    if (MODE_SENDER.equals(deviceRole)) {
+                        activateRoleRuntime();
+                    } else {
+                        refreshUi();
+                    }
                 })
+                .setNegativeButton("Cancel", null)
                 .show();
     }
 
@@ -460,6 +491,7 @@ public class MainActivity extends AppCompatActivity {
         }
         senderTargetIp = savedIp;
         senderTargetPort = prefs.getInt("senderTargetPort", DEFAULT_PORT);
+        customSubnetMask = prefs.getString("customSubnetMask", "255.255.255.0");
         isHandshakeSynced = false;
         lastAutoScanMs = 0L;
 
@@ -470,7 +502,9 @@ public class MainActivity extends AppCompatActivity {
         appendTerminal(buildNetworkDetailsSummary(senderTargetPort));
         appendTerminal("DEVICE IP : " + localIp);
         appendTerminal("DEVICE MAC: " + localMac);
-        appendTerminal("INIT TGT  : http://" + senderTargetIp + ":" + senderTargetPort + "/gps");
+        appendTerminal("DHCP IP   : " + localIp);
+        appendTerminal("TGT IP    : " + senderTargetIp + ":" + senderTargetPort);
+        appendTerminal("SUBNET    : " + customSubnetMask);
         appendTerminal("GPS STATE : " + senderGpsStatus);
 
         requestLocationPermissions();
@@ -592,18 +626,27 @@ public class MainActivity extends AppCompatActivity {
             }
         } catch (Exception ignored) { }
 
-        // 2. Derive subnet peers from own IPv4 interface
+        // 2. Derive subnet peers from own IPv4 and target IP using configured Subnet Mask
         String myIp = getDeviceIpAddress();
-        if (isValidIpv4(myIp)) {
-            int dot = myIp.lastIndexOf('.');
-            if (dot > 0) {
-                String prefix = myIp.substring(0, dot + 1);
-                String[] commonLastOctets = {"1", "2", "10", "11", "100", "101", "129", "130", "150", "200", "254"};
+        String maskToUse = prefs.getString("customSubnetMask", customSubnetMask);
+        long maskLong = ipv4ToLong(maskToUse);
+        if (maskLong <= 0) maskLong = 0xFFFFFF00L;
+
+        String[] seedIps = {myIp, senderTargetIp};
+        String[] commonLastOctets = {"1", "2", "10", "11", "50", "100", "101", "129", "130", "150", "178", "200", "254"};
+        for (String baseIp : seedIps) {
+            long ipL = ipv4ToLong(baseIp);
+            if (ipL >= 0) {
+                long netStart = ipL & maskLong;
                 for (String last : commonLastOctets) {
-                    String peer = prefix + last;
-                    if (!peer.equals(myIp) && !candidates.contains(peer)) {
-                        candidates.add(peer);
-                    }
+                    try {
+                        int hostOffset = Integer.parseInt(last);
+                        long candLong = netStart | (hostOffset & (~maskLong & 0xFFFFFFFFL));
+                        String peer = longToIpv4(candLong);
+                        if (!peer.equals(myIp) && !candidates.contains(peer)) {
+                            candidates.add(peer);
+                        }
+                    } catch (Exception ignored) { }
                 }
             }
         }
@@ -934,15 +977,7 @@ public class MainActivity extends AppCompatActivity {
                     loadReadOnlyCsvCost();
                     promptReceiverGpsSourceDialog();
                 })
-                .setNeutralButton("Receiver GPS (" + receiverGpsSource + ")", (d, w) -> {
-                    stopSenderUpdatesSafe();
-                    deviceRole = MODE_RECEIVER;
-                    prefs.edit().putString("deviceRole", MODE_RECEIVER).apply();
-                    bindReceiverFullViews();
-                    setupReceiverSpinnersAndButtons();
-                    loadReadOnlyCsvCost();
-                    promptReceiverGpsSourceDialog();
-                })
+                .setNeutralButton("Edit TGT IP / Mask", (d, w) -> showTargetAndMaskDialog())
                 .show();
     }
 
