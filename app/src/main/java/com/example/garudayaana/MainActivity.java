@@ -130,7 +130,7 @@ public class MainActivity extends AppCompatActivity {
     private LocationManager locationManager;
     private Location lastSenderLocation;
     private double senderSessionKm = 0.0;
-    private String senderTargetIp = "192.168.43.1";
+    private String senderTargetIp = "192.168.43.50";
     private int senderTargetPort = DEFAULT_PORT;
     private long senderPacketSeq = 0L;
     private String senderGpsStatus = "SEARCHING";
@@ -381,7 +381,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showSenderTargetDialog() {
-        senderTargetIp = prefs.getString("senderTargetIp", "192.168.43.1");
+        senderTargetIp = prefs.getString("senderTargetIp", "192.168.43.50");
         senderTargetPort = prefs.getInt("senderTargetPort", DEFAULT_PORT);
 
         LinearLayout box = new LinearLayout(this);
@@ -453,7 +453,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void startSenderMode() {
-        senderTargetIp = prefs.getString("senderTargetIp", senderTargetIp);
+        String savedIp = prefs.getString("senderTargetIp", senderTargetIp);
+        if ("192.168.43.1".equals(savedIp)) {
+            savedIp = "192.168.43.50";
+            prefs.edit().putString("senderTargetIp", savedIp).apply();
+        }
+        senderTargetIp = savedIp;
         senderTargetPort = prefs.getInt("senderTargetPort", DEFAULT_PORT);
         isHandshakeSynced = false;
         lastAutoScanMs = 0L;
@@ -602,7 +607,7 @@ public class MainActivity extends AppCompatActivity {
         }
 
         // 3. Fallback common Android hotspot IPs
-        String[] defaultHotspotIps = {"192.168.43.1", "192.168.43.10", "172.20.10.1"};
+        String[] defaultHotspotIps = {"192.168.43.50", "192.168.43.500", "172.20.10.1"};
         for (String hIp : defaultHotspotIps) {
             if (!hIp.equals(myIp) && !candidates.contains(hIp)) {
                 candidates.add(hIp);
