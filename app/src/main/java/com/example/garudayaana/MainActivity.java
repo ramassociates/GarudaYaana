@@ -467,6 +467,7 @@ public class MainActivity extends AppCompatActivity {
         String localMac = getDeviceMacAddress();
 
         appendTerminal("=== SENDER AUTO-HANDSHAKE STARTED ===");
+        appendTerminal(buildNetworkDetailsSummary(senderTargetPort));
         appendTerminal("DEVICE IP : " + localIp);
         appendTerminal("DEVICE MAC: " + localMac);
         appendTerminal("INIT TGT  : http://" + senderTargetIp + ":" + senderTargetPort + "/gps");
@@ -494,6 +495,7 @@ public class MainActivity extends AppCompatActivity {
         String localMac = getDeviceMacAddress();
 
         appendTerminal("=== RECEIVER READY ===");
+        appendTerminal(buildNetworkDetailsSummary(DEFAULT_PORT));
         appendTerminal("DEVICE IP : " + localIp + ":" + DEFAULT_PORT);
         appendTerminal("DEVICE MAC: " + localMac);
         appendTerminal("GPS MODE  : " + receiverGpsSource);
@@ -773,9 +775,10 @@ public class MainActivity extends AppCompatActivity {
                         .apply();
             }
 
+            String reportedSenderIp = obj.optString("sender_ip", remoteIp);
             appendTerminal(String.format(Locale.US,
-                    "RX #%d [%s] GPS:%s | %.5f,%.5f | km:%.3f | spd:%.1f",
-                    seq, remoteIp, (hasFix ? "YES" : "NO-FIX"), lat, lon, incomingKm, spd));
+                    "RX #%d [SRC_IP:%s / REMOTE:%s :%d] GPS:%s | %.5f,%.5f | km:%.3f | spd:%.1f",
+                    seq, reportedSenderIp, remoteIp, DEFAULT_PORT, (hasFix ? "YES" : "NO-FIX"), lat, lon, incomingKm, spd));
 
             mainHandler.post(() -> {
                 if (tvGpsNavStatus != null) {
@@ -1109,6 +1112,91 @@ public class MainActivity extends AppCompatActivity {
             tvRange7to10.setText(String.format(Locale.US, "7-10 km\nCost: ₹%.0f-%.0f",
                     7 * rateWithIncome, 10 * rateWithIncome));
         }
+    }
+
+
+    private String prefixLengthToSubnetMask(int prefixLen) {
+        if (prefixLen < 0 || prefixLen > 32) return "255.255.255.0";
+        long mask = (prefixLen == 0) ? 0L : ((-1L) << (32 - prefixLen)) & 0xFFFFFFFFL;
+        return String.format(Locale.US, "%d.%d.%d.%d",
+                (mask >> 24) & 0xFF, (mask >> 16) & 0xFF, (mask >> 8) & 0xFF, mask & 0xFF);
+    }
+
+    private long ipv4ToLong(String ip) {
+        try {
+            String[] parts = ip.split("\\.");
+            if (parts.length != 4) return -1L;
+            long val = 0L;
+            for (String p : parts) {
+                int o = Integer.parseInt(p);
+                if (o < 0 || o > 255) return -1L;
+                val = (val << 8) | o;
+            }
+            return val;
+        } catch (Exception e) {
+            return -1L;
+        }
+    }
+
+    private String longToIpv4(long val) {
+        return String.format(Locale.US, "%d.%d.%d.%d",
+                (val >> 24) & 0xFF, (val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF);
+    }
+
+    private String guessGatewayIp(String localIp, int prefixLen) {
+        long ipLong = ipv4ToLong(localIp);
+        if (ipLong < 0) return "192.168.43.1";
+        long mask = (prefixLen <= 0 || prefixLen >= 32) ? 0xFFFFFF00L : ((-1L) << (32 - prefixLen)) & 0xFFFFFFFFL;
+        long netStart = ipLong & mask;
+        // Common gateway is network + 1 (or .1 in 192.168.43.x)
+        long gw = netStart + 1L;
+        if (gw == ipLong) {
+            gw = netStart + 254L;
+        }
+        return longToIpv4(gw);
+    }
+
+    private String buildNetworkDetailsSummary(int port) {
+        String ip = "0.0.0.0";
+        String ifaceName = "none";
+        int prefixLen = 24;
+        try {
+            List<NetworkInterface> interfaces = Collections.list(NetworkInterface.getNetworkInterfaces());
+            for (NetworkInterface intf : interfaces) {
+                if (!intf.isUp() || intf.isLoopback()) continue;
+                for (java.net.InterfaceAddress ia : intf.getInterfaceAddresses()) {
+                    InetAddress addr = ia.getAddress();
+                    if (!addr.isLoopbackAddress() && addr instanceof Inet4Address) {
+                        ip = addr.getHostAddress();
+                        ifaceName = intf.getName();
+                        prefixLen = ia.getNetworkPrefixLength();
+                        if (prefixLen <= 0 || prefixLen > 32) prefixLen = 24;
+                        break;
+                    }
+                }
+                if (!"0.0.0.0".equals(ip)) break;
+            }
+        } catch (Exception ignored) { }
+
+        String maskStr = prefixLengthToSubnetMask(prefixLen);
+        String gwStr = guessGatewayIp(ip, prefixLen);
+        long ipLong = ipv4ToLong(ip);
+        String rangeStr = "192.168.43.1 - 192.168.43.254";
+        if (ipLong >= 0) {
+            long maskLong = (prefixLen <= 0 || prefixLen >= 32) ? 0xFFFFFF00L : ((-1L) << (32 - prefixLen)) & 0xFFFFFFFFL;
+            long netStart = ipLong & maskLong;
+            long netEnd = netStart | (~maskLong & 0xFFFFFFFFL);
+            long firstHost = (prefixLen < 31) ? (netStart + 1L) : netStart;
+            long lastHost = (prefixLen < 31) ? (netEnd - 1L) : netEnd;
+            rangeStr = longToIpv4(firstHost) + " - " + longToIpv4(lastHost);
+        }
+
+        return "IFACE:" + ifaceName
+                + " | IP:" + ip
+                + " | PORT:" + port
+                + " | GW:" + gwStr
+                + " | MASK:" + maskStr + " (/" + prefixLen + ")"
+                + " | RANGE:" + rangeStr;
     }
 
     private String getDeviceIpAddress() {
