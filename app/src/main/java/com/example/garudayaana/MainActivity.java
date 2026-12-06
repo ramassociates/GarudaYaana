@@ -22,6 +22,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -99,13 +100,23 @@ public class MainActivity extends AppCompatActivity {
     private PowerManager.WakeLock wakeLock;
     private AlertDialog activeDialog = null;
 
-    // Compact Always-Visible Header Bar (IP, Live Odometer, Live KM, Required Cost/KM + SHOW/HIDE)
-    private TextView tvCompactMainBar;
+    // Large Single-Line Readout Views (Always visible in RECEIVER mode, filling screen width)
+    private TextView tvBigSingleLinePrimary;
+    private TextView tvBigSingleLineSecondary;
+
+    // Bottom Centered Compact Strip with SHOW/HIDE button
+    private TextView tvBottomCompactInfo;
     private Button btnToggleShowHide;
+
+    // Collapsible Full Menu Container (Hidden by default until SHOW is clicked)
     private LinearLayout llCollapsibleFullMenu;
     private boolean isFullMenuVisible = false;
 
-    // Profit / Loss Status Card (Moved inside Show/Hide drawer)
+    // Always-visible Live Command Window at the bottom of Receiver screen
+    private TextView tvAlwaysLiveCommandWindow;
+    private ScrollView svAlwaysLiveCommand;
+
+    // Profit / Loss Status Card (Inside Show/Hide drawer)
     private TextView tvProfitLossStatus;
     private TextView tvMeterSummary;
     private TextView tvPlatformBreakdown;
@@ -167,6 +178,7 @@ public class MainActivity extends AppCompatActivity {
     private LocationManager locationManager;
     private Location lastSenderLocation;
     private double senderSessionKm = 0.0;
+    private float latestSpeedKmh = 0.0f;
     private String senderTargetIp = "192.168.43.50";
     private String customSubnetMask = "255.255.255.0";
     private int senderTargetPort = DEFAULT_PORT;
@@ -227,7 +239,7 @@ public class MainActivity extends AppCompatActivity {
 
     private double dailyNetIncomeGoal = 2000.0;
     private double dailyTargetKm = 120.0;
-    private double dailyStandingCost = 0.0; // Idle fixed cost/day (Ins + Tax + Pol + Dep + Add-on EMIs)
+    private double dailyStandingCost = 0.0;
 
     private final ArrayList<String> speechPlatformsList = new ArrayList<>();
     private final ArrayList<CustomExpense> expenseFleetList = new ArrayList<>();
@@ -240,11 +252,20 @@ public class MainActivity extends AppCompatActivity {
             }
             float acc = location.hasAccuracy() ? location.getAccuracy() : 999f;
             receiverGpsStatus = String.format(Locale.US, "LOCKED (±%.0fm)", acc);
+            if (location.hasSpeed()) {
+                latestSpeedKmh = Math.max(0.0f, location.getSpeed() * 3.6f);
+            }
 
             if (lastLocalReceiverLocation != null && acc <= 50f) {
                 float deltaMeters = lastLocalReceiverLocation.distanceTo(location);
                 if (deltaMeters >= 2.0f) {
                     double deltaKm = deltaMeters / 1000.0;
+                    if (!location.hasSpeed() && location.getTime() > lastLocalReceiverLocation.getTime()) {
+                        float sec = (location.getTime() - lastLocalReceiverLocation.getTime()) / 1000f;
+                        if (sec > 0f) {
+                            latestSpeedKmh = (float) ((deltaKm / (sec / 3600.0)));
+                        }
+                    }
                     boolean isAppStarted = "true".equalsIgnoreCase(prefs.getString("isAppStarted", "true"));
                     boolean isTripStarted = "true".equalsIgnoreCase(prefs.getString("isTripStarted", "false"));
                     double accKm = parseDouble(prefs.getString("accumulatedDistanceKm", "0.0"), 0.0);
@@ -263,8 +284,8 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
             lastLocalReceiverLocation = location;
-            appendTerminal(String.format(Locale.US, "INBUILT GPS: %.5f,%.5f | acc %.0fm",
-                    location.getLatitude(), location.getLongitude(), acc));
+            appendTerminal(String.format(Locale.US, "INBUILT GPS: %.5f,%.5f | spd %.1fkm/h | acc %.0fm",
+                    location.getLatitude(), location.getLongitude(), latestSpeedKmh, acc));
             mainHandler.post(() -> {
                 if (tvGpsNavStatus != null) {
                     tvGpsNavStatus.setText("GPS: " + receiverGpsStatus);
@@ -288,6 +309,9 @@ public class MainActivity extends AppCompatActivity {
         public void onLocationChanged(@NonNull Location location) {
             float acc = location.hasAccuracy() ? location.getAccuracy() : 999f;
             senderGpsStatus = String.format(Locale.US, "LOCKED (±%.0fm)", acc);
+            if (location.hasSpeed()) {
+                latestSpeedKmh = Math.max(0.0f, location.getSpeed() * 3.6f);
+            }
 
             if (lastSenderLocation != null && acc <= 50f) {
                 float deltaMeters = lastSenderLocation.distanceTo(location);
@@ -296,8 +320,8 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
             lastSenderLocation = location;
-            appendTerminal(String.format(Locale.US, "GPS LOCK: %.5f,%.5f | acc %.0fm | dist %.3fkm",
-                    location.getLatitude(), location.getLongitude(), acc, senderSessionKm));
+            appendTerminal(String.format(Locale.US, "GPS LOCK: %.5f,%.5f | spd %.1fkm/h | dist %.3fkm",
+                    location.getLatitude(), location.getLongitude(), latestSpeedKmh, senderSessionKm));
         }
 
         @Override
@@ -414,46 +438,46 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // =========================================================================================
-    // 2. RECEIVER COMPACT STRIP + SHOW/HIDE DRAWER + FULL WORKING MENU
+    // 2. RECEIVER: LARGE SINGLE-LINE READOUTS + BOTTOM CENTERED COMPACT SHOW BAR + LIVE CMD WINDOW
     // =========================================================================================
     private void buildReceiverUiWithShowHideWrapper() {
         LinearLayout outerRoot = new LinearLayout(this);
         outerRoot.setOrientation(LinearLayout.VERTICAL);
         outerRoot.setBackgroundColor(Color.parseColor("#070A0F"));
 
-        // 1. Always-visible Compact Strip: IP | ODO | KM | REQ COST/KM + SHOW/HIDE Button
-        LinearLayout compactStrip = new LinearLayout(this);
-        compactStrip.setOrientation(LinearLayout.HORIZONTAL);
-        compactStrip.setGravity(Gravity.CENTER_VERTICAL);
-        compactStrip.setBackgroundColor(Color.parseColor("#0F172A"));
-        compactStrip.setPadding(dp(10), dp(8), dp(10), dp(8));
+        // 1. Top / Main Large Single-Line Screen-Filling Readout Panel (Keeps blue accent & large fonts)
+        LinearLayout bigSingleLinePanel = new LinearLayout(this);
+        bigSingleLinePanel.setOrientation(LinearLayout.VERTICAL);
+        bigSingleLinePanel.setBackgroundColor(Color.parseColor("#0B192C"));
+        bigSingleLinePanel.setPadding(dp(10), dp(10), dp(10), dp(10));
+        LinearLayout.LayoutParams bigPanelLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bigPanelLp.setMargins(dp(8), dp(6), dp(8), dp(4));
 
-        tvCompactMainBar = new TextView(this);
-        tvCompactMainBar.setTextColor(Color.parseColor("#38BDF8"));
-        tvCompactMainBar.setTextSize(12f);
-        tvCompactMainBar.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        compactStrip.addView(tvCompactMainBar, infoLp);
+        tvBigSingleLinePrimary = new TextView(this);
+        tvBigSingleLinePrimary.setTextColor(Color.parseColor("#38BDF8"));
+        tvBigSingleLinePrimary.setTextSize(26f);
+        tvBigSingleLinePrimary.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvBigSingleLinePrimary.setSingleLine(true);
+        tvBigSingleLinePrimary.setEllipsize(TextUtils.TruncateAt.MARQUEE);
+        tvBigSingleLinePrimary.setMarqueeRepeatLimit(-1);
+        tvBigSingleLinePrimary.setSelected(true);
+        bigSingleLinePanel.addView(tvBigSingleLinePrimary);
 
-        btnToggleShowHide = new Button(this);
-        btnToggleShowHide.setText(isFullMenuVisible ? "HIDE" : "SHOW");
-        btnToggleShowHide.setTextSize(12f);
-        btnToggleShowHide.setBackgroundColor(Color.parseColor("#0284C7"));
-        btnToggleShowHide.setTextColor(Color.WHITE);
-        btnToggleShowHide.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        btnToggleShowHide.setOnClickListener(v -> {
-            isFullMenuVisible = !isFullMenuVisible;
-            if (llCollapsibleFullMenu != null) {
-                llCollapsibleFullMenu.setVisibility(isFullMenuVisible ? View.VISIBLE : View.GONE);
-            }
-            btnToggleShowHide.setText(isFullMenuVisible ? "HIDE" : "SHOW");
-            refreshUi();
-        });
-        compactStrip.addView(btnToggleShowHide);
+        tvBigSingleLineSecondary = new TextView(this);
+        tvBigSingleLineSecondary.setTextColor(Color.parseColor("#7DD3FC"));
+        tvBigSingleLineSecondary.setTextSize(22f);
+        tvBigSingleLineSecondary.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvBigSingleLineSecondary.setSingleLine(true);
+        tvBigSingleLineSecondary.setEllipsize(TextUtils.TruncateAt.MARQUEE);
+        tvBigSingleLineSecondary.setMarqueeRepeatLimit(-1);
+        tvBigSingleLineSecondary.setSelected(true);
+        LinearLayout.LayoutParams secLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        secLp.setMargins(0, dp(4), 0, 0);
+        bigSingleLinePanel.addView(tvBigSingleLineSecondary, secLp);
 
-        outerRoot.addView(compactStrip, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        outerRoot.addView(bigSingleLinePanel, bigPanelLp);
 
         // 2. Collapsible Full Menu Container (Hidden by default until SHOW is clicked)
         llCollapsibleFullMenu = new LinearLayout(this);
@@ -467,7 +491,7 @@ public class MainActivity extends AppCompatActivity {
         statusCard.setPadding(dp(10), dp(10), dp(10), dp(10));
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cardLp.setMargins(dp(8), dp(6), dp(8), dp(4));
+        cardLp.setMargins(dp(8), dp(4), dp(8), dp(4));
 
         tvProfitLossStatus = new TextView(this);
         tvProfitLossStatus.setText("LOSS / DEFICIT: -₹0");
@@ -527,11 +551,70 @@ public class MainActivity extends AppCompatActivity {
 
         if (legacyFullLayout != null) {
             llCollapsibleFullMenu.addView(legacyFullLayout, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
-        outerRoot.addView(llCollapsibleFullMenu, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        ScrollView collapsibleScroll = new ScrollView(this);
+        collapsibleScroll.addView(llCollapsibleFullMenu);
+
+        LinearLayout.LayoutParams collScrollLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        outerRoot.addView(collapsibleScroll, collScrollLp);
+
+        // 3. Bottom Centered Compact Details Bar (including SHOW/HIDE button)
+        LinearLayout bottomCompactCenteredStrip = new LinearLayout(this);
+        bottomCompactCenteredStrip.setOrientation(LinearLayout.HORIZONTAL);
+        bottomCompactCenteredStrip.setGravity(Gravity.CENTER);
+        bottomCompactCenteredStrip.setBackgroundColor(Color.parseColor("#0F172A"));
+        bottomCompactCenteredStrip.setPadding(dp(8), dp(5), dp(8), dp(5));
+
+        tvBottomCompactInfo = new TextView(this);
+        tvBottomCompactInfo.setTextColor(Color.parseColor("#38BDF8"));
+        tvBottomCompactInfo.setTextSize(10f);
+        tvBottomCompactInfo.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvBottomCompactInfo.setGravity(Gravity.CENTER);
+        tvBottomCompactInfo.setSingleLine(true);
+        bottomCompactCenteredStrip.addView(tvBottomCompactInfo);
+
+        btnToggleShowHide = new Button(this);
+        btnToggleShowHide.setText(isFullMenuVisible ? "HIDE" : "SHOW");
+        btnToggleShowHide.setTextSize(10f);
+        btnToggleShowHide.setMinimumHeight(dp(30));
+        btnToggleShowHide.setMinWidth(dp(56));
+        btnToggleShowHide.setPadding(dp(8), dp(2), dp(8), dp(2));
+        btnToggleShowHide.setBackgroundColor(Color.parseColor("#0284C7"));
+        btnToggleShowHide.setTextColor(Color.WHITE);
+        btnToggleShowHide.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        LinearLayout.LayoutParams toggleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        toggleLp.setMargins(dp(8), 0, 0, 0);
+        btnToggleShowHide.setOnClickListener(v -> {
+            isFullMenuVisible = !isFullMenuVisible;
+            if (llCollapsibleFullMenu != null) {
+                llCollapsibleFullMenu.setVisibility(isFullMenuVisible ? View.VISIBLE : View.GONE);
+            }
+            btnToggleShowHide.setText(isFullMenuVisible ? "HIDE" : "SHOW");
+            refreshUi();
+        });
+        bottomCompactCenteredStrip.addView(btnToggleShowHide, toggleLp);
+
+        outerRoot.addView(bottomCompactCenteredStrip, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 4. Always-Visible Running Command Window at the Very Bottom (Stays visible even when HIDE is active)
+        svAlwaysLiveCommand = new ScrollView(this);
+        svAlwaysLiveCommand.setBackgroundColor(Color.BLACK);
+        svAlwaysLiveCommand.setPadding(dp(8), dp(4), dp(8), dp(6));
+
+        tvAlwaysLiveCommandWindow = new TextView(this);
+        tvAlwaysLiveCommandWindow.setTextColor(Color.parseColor("#00FF00"));
+        tvAlwaysLiveCommandWindow.setTextSize(11f);
+        tvAlwaysLiveCommandWindow.setTypeface(Typeface.MONOSPACE);
+        svAlwaysLiveCommand.addView(tvAlwaysLiveCommandWindow);
+
+        LinearLayout.LayoutParams liveCmdLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(125));
+        outerRoot.addView(svAlwaysLiveCommand, liveCmdLp);
 
         setContentView(outerRoot);
         bindReceiverFullViews();
@@ -643,7 +726,6 @@ public class MainActivity extends AppCompatActivity {
                     }));
         }
 
-        // REINSTATES THE FULL OLD CONFIG MENU HUB!
         if (btnVehicleConfig != null) {
             btnVehicleConfig.setOnClickListener(v -> showCentralConfigLandingMenu());
         }
@@ -771,13 +853,11 @@ public class MainActivity extends AppCompatActivity {
         final EditText etOwnership = createDialogEditText(this, "Ownership (Commercial / Own):",
                 ownership, mainContainer);
 
-        // Purchase Price & Depreciation
         final EditText etExShowroom = createDialogEditText(this, "Vehicle Purchase / Ex-Showroom Price (₹):",
                 String.format(Locale.US, "%.0f", exShowroomPrice), mainContainer);
         final EditText etDep = createDialogEditText(this, "Annual Depreciation (%):",
                 String.valueOf(depreciationPercent), mainContainer);
 
-        // Insurance, Road Tax, Pollution & Renewal Dates
         final EditText etInsurance = createDialogEditText(this, "Annual Insurance Amount (₹):",
                 String.format(Locale.US, "%.0f", insuranceAmount), mainContainer);
         final EditText etInsExp = createDialogEditText(this, "Insurance Renewal / Expiry Date (DD/MM/YYYY):",
@@ -793,7 +873,6 @@ public class MainActivity extends AppCompatActivity {
         final EditText etBatDate = createDialogEditText(this, "Battery Install / Renewal Date (DD/MM/YYYY):",
                 batteryInstallDate, mainContainer);
 
-        // Fuel Tank Capacity, Fuel Rate & Range
         final EditText etFuelType = createDialogEditText(this, "Fuel Type (CNG / Petrol / Diesel / EV):",
                 fuelType, mainContainer);
         final EditText etFuelCap = createDialogEditText(this, "Fuel Tank Capacity (Kg / Liters):",
@@ -803,7 +882,6 @@ public class MainActivity extends AppCompatActivity {
         final EditText etMaxRange = createDialogEditText(this, "Expected Full-Tank Range (km):",
                 String.valueOf(maxExpectedRangeKm), mainContainer);
 
-        // Odometer & Tyres
         final EditText etOdoBase = createDialogEditText(this, "Current Odometer Baseline (km):",
                 String.format(Locale.US, "%.1f", vehicleOdoBaseline), mainContainer);
         final EditText etTyreCount = createDialogEditText(this, "Total Tyres (e.g. 5 for Car, 4 for Auto):",
@@ -813,7 +891,6 @@ public class MainActivity extends AppCompatActivity {
         final EditText etTyreLifeKm = createDialogEditText(this, "Tyre Replacement Life (km):",
                 String.valueOf(tyreReplacementKm), mainContainer);
 
-        // Daily & Monthly Target
         final EditText etDailyGoal = createDialogEditText(this, "Daily Net Take-Home Target (₹):",
                 String.format(Locale.US, "%.0f", dailyNetIncomeGoal), mainContainer);
         final EditText etDailyKm = createDialogEditText(this, "Daily Target KM (for Fixed Cost/km split):",
@@ -887,7 +964,6 @@ public class MainActivity extends AppCompatActivity {
         mainContainer.setPadding(36, 20, 36, 20);
         scrollWrapper.addView(mainContainer);
 
-        // Monthly Requirement Target Section
         final EditText etMonthlyGoal = createDialogEditText(this,
                 "Monthly Net Income Requirement Target (₹ / 26 working days):",
                 String.format(Locale.US, "%.0f", dailyNetIncomeGoal * 26.0), mainContainer);
@@ -1203,7 +1279,7 @@ public class MainActivity extends AppCompatActivity {
     private void parseAdvancedVehicleCSV(File file) {
         if (file == null || !file.exists()) return;
         try (Scanner scanner = new Scanner(file)) {
-            if (scanner.hasNextLine()) scanner.nextLine(); // Skip header
+            if (scanner.hasNextLine()) scanner.nextLine();
             if (scanner.hasNextLine()) {
                 String[] tokens = scanner.nextLine().split(",");
                 if (tokens.length >= 21) {
@@ -1675,7 +1751,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // =========================================================================================
-    // 7. LIVE DASHBOARD REFRESH (USING CSV IDLE FIXED COST + VARIABLE FUEL/TYRE COST + TARGET)
+    // 7. LIVE DASHBOARD REFRESH (LARGE SINGLE-LINE DATA + BOTTOM COMPACT BAR + FULL VIEWS)
     // =========================================================================================
     private void refreshUi() {
         if (MODE_SENDER.equals(deviceRole)) {
@@ -1689,24 +1765,18 @@ public class MainActivity extends AppCompatActivity {
         double spotExp = parseDouble(prefs.getString("dailySpotExpenses", "0.0"), 0.0);
         double earnings = computeTotalPlatformIncome();
 
-        // 1. Fixed Idle Standing Cost/day from CSV (Insurance + Tax + Pollution + Depreciation + Add-on EMIs)
         double idleStandingCost = calculateDailyIdleStandingCost();
-
-        // 2. Variable Running Cost/km from CSV (Fuel/CNG + Tyre Wear)
         double varRunCostPerKm = getVariableRunningCostPerKm();
         double todayVariableRunCost = shiftKm * varRunCostPerKm;
 
-        // 3. Baseline Required Per-KM Rate (Idle Fixed Cost + Daily Net Target split across Daily Target KM + Running Cost/km)
         double safeDailyKm = Math.max(1.0, dailyTargetKm);
         double fixedPlusGoalPerKm = (idleStandingCost + dailyNetIncomeGoal) / safeDailyKm;
         double baselineReqPerKm = varRunCostPerKm + fixedPlusGoalPerKm;
 
-        // 4. Live Total Expenditure & Profit/Deficit
         double totalRequiredForProfit = idleStandingCost + dailyNetIncomeGoal + todayVariableRunCost + spotExp;
         double netProfitOrDeficit = earnings - totalRequiredForProfit;
         double currentAvgPerKm = (shiftKm > 0.01) ? (earnings / shiftKm) : 0.0;
 
-        // Dynamic live required cost/km to recover deficit over remaining target KM
         double remainingTargetKm = Math.max(1.0, safeDailyKm - shiftKm);
         double liveReqCostPerKm = (netProfitOrDeficit < 0.0)
                 ? ((Math.abs(netProfitOrDeficit) / remainingTargetKm) + varRunCostPerKm)
@@ -1714,11 +1784,23 @@ public class MainActivity extends AppCompatActivity {
 
         String ipNow = getDeviceIpAddress();
 
-        // Always-Visible Compact Strip (IP | ODO | LIVE KM | LIVE REQ COST/KM)
-        if (tvCompactMainBar != null) {
-            tvCompactMainBar.setText(String.format(Locale.US,
-                    "IP:%s | ODO:%.1f | KM:%.2f | REQ:₹%.2f/km",
-                    ipNow, liveOdo, shiftKm, liveReqCostPerKm));
+        // Large Single-Line Readouts filling screen width cleanly with large fonts
+        if (tvBigSingleLinePrimary != null) {
+            tvBigSingleLinePrimary.setText(String.format(Locale.US,
+                    "SPD:%.0fkm/h | KM:%.2f | ODO:%.1f",
+                    latestSpeedKmh, shiftKm, liveOdo));
+        }
+        if (tvBigSingleLineSecondary != null) {
+            tvBigSingleLineSecondary.setText(String.format(Locale.US,
+                    "AVG:₹%.2f/km | REQ:₹%.2f/km | INC:₹%.0f",
+                    currentAvgPerKm, liveReqCostPerKm, earnings));
+        }
+
+        // Bottom Centered Compact Details Strip (includes SHOW/HIDE button)
+        if (tvBottomCompactInfo != null) {
+            tvBottomCompactInfo.setText(String.format(Locale.US,
+                    "%s | IP:%s | FIX:₹%.0f/d",
+                    regNumber, ipNow, idleStandingCost));
         }
 
         // Profit / Loss Card inside Show/Hide drawer
@@ -2260,6 +2342,7 @@ public class MainActivity extends AppCompatActivity {
             }
 
             receiverGpsStatus = hasFix ? "EXT LOCKED" : "EXT NO-FIX";
+            latestSpeedKmh = (float) Math.max(0.0, spd);
 
             double deltaKm = (incomingKm >= lastRemoteKm) ? (incomingKm - lastRemoteKm) : incomingKm;
             lastRemoteKm = incomingKm;
@@ -2504,13 +2587,24 @@ public class MainActivity extends AppCompatActivity {
                 if (svSenderCommand != null) {
                     svSenderCommand.post(() -> svSenderCommand.fullScroll(View.FOCUS_DOWN));
                 }
-            } else if (tvTerminalLog != null) {
-                if (tvTerminalLog.getText().length() > 12000) {
-                    tvTerminalLog.setText("");
+            } else {
+                if (tvAlwaysLiveCommandWindow != null) {
+                    if (tvAlwaysLiveCommandWindow.getText().length() > 12000) {
+                        tvAlwaysLiveCommandWindow.setText("");
+                    }
+                    tvAlwaysLiveCommandWindow.append(line);
+                    if (svAlwaysLiveCommand != null) {
+                        svAlwaysLiveCommand.post(() -> svAlwaysLiveCommand.fullScroll(View.FOCUS_DOWN));
+                    }
                 }
-                tvTerminalLog.append(line);
-                if (svTerminal != null) {
-                    svTerminal.post(() -> svTerminal.fullScroll(View.FOCUS_DOWN));
+                if (tvTerminalLog != null) {
+                    if (tvTerminalLog.getText().length() > 12000) {
+                        tvTerminalLog.setText("");
+                    }
+                    tvTerminalLog.append(line);
+                    if (svTerminal != null) {
+                        svTerminal.post(() -> svTerminal.fullScroll(View.FOCUS_DOWN));
+                    }
                 }
             }
         });
