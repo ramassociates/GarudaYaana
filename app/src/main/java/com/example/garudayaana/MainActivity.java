@@ -414,11 +414,6 @@ public class MainActivity extends AppCompatActivity {
         refreshUi();
     }
 
-    /**
-     * Sets/replaces the selected platform's total income for today (rather than stacking previous
-     * entries for that same platform), sums across all platforms for today's total income, and
-     * immediately recalculates averages, profit/loss, and target gap.
-     */
     private void applyPlatformTotalIncomeUpdate() {
         if (etTotalRevenueInput == null) return;
         String raw = etTotalRevenueInput.getText().toString().trim();
@@ -553,7 +548,7 @@ public class MainActivity extends AppCompatActivity {
         double dailyGoal = monthlyTarget / 26.0;
         double runningCost = shiftKm * readOnlyCsvCostPerKm;
         double totalRequired = dailyGoal + runningCost + spotExp;
-        double netVsTarget = earnings - totalRequired; // negative means deficit/loss
+        double netVsTarget = earnings - totalRequired;
 
         String dateStr = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date());
         double u = parseDouble(prefs.getString("platform_total_Uber", "0.0"), 0.0);
@@ -581,7 +576,6 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, "CSV save error", Toast.LENGTH_SHORT).show();
         }
 
-        // Advance baseline odometer and reset today's counters
         SharedPreferences.Editor ed = prefs.edit()
                 .putString("vehicleOdoBaseline", String.format(Locale.US, "%.2f", liveOdo))
                 .putString("accumulatedDistanceKm", "0.0")
