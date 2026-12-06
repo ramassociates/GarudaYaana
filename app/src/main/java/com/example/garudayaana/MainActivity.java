@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -16,7 +17,9 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
@@ -36,6 +39,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -74,56 +78,29 @@ public class MainActivity extends AppCompatActivity {
     private static final int REQ_LOCATION_PERM = 3001;
 
     private static final String READONLY_CSV_NAME = "garudayana_vehicle_cost.csv";
+    private static final String DAILY_DEFICIT_CSV_NAME = "garudayana_daily_ledger.csv";
+
+    private static final String[] PLATFORMS = {"Uber", "Rapido", "Kerala Savari", "Direct"};
 
     private SharedPreferences prefs;
     private String deviceRole = MODE_UNSET;
+    private PowerManager.WakeLock wakeLock;
 
-    private TextView tvVehicleStatus;
-    private TextView tvGpsNavStatus;
-    private TextView tvRunningCostPerKm;
-    private TextView tvTodayTotalCost;
-    private TextView tvKmReadDisplay;
-    private TextView tvCurrentAvg;
+    // Clean Main Display Views (No clutter buttons on main screen except Income Update + ADVANCE menu)
+    private TextView tvTopInfo;
+    private TextView tvMeterSummary;
+    private TextView tvProfitLossStatus;
+    private TextView tvPlatformBreakdown;
 
     private Spinner spnQuickPlatform;
     private EditText etTotalRevenueInput;
     private Button btnUpdateRevenue;
+    private Button btnAdvanceMenu;
 
-    private TextView tvOdoMeter;
-    private TextView tvTotalDist;
-    private TextView tvMinReqAvg;
-    private TextView tvWaitTime;
-    private TextView tvDryRun;
-    private TextView tvEarnings;
-    private TextView tvAvgFuelCons;
-    private TextView tvAvailFuel;
-
-    private TextView tvFlashOfferGuide;
-    private Spinner spnPassDuration;
-    private EditText etPlatformPassCost;
-    private EditText etTripKmCheck;
-    private EditText etFlashFareCheck;
-    private Button btnCalcPlatformTrip;
-    private TextView tvFlashFareResult;
-    private TextView tvRange1to3;
-    private TextView tvRange4to6;
-    private TextView tvRange7to10;
-
-    private TextView tvPlatformFeasibility;
-    private TextView tvLiveNetProfit;
-    private TextView tvTargetGap;
-
-    private Button btnAppToggle;
-    private Button btnTripToggle;
-    private Button btnExitApp;
-    private Button btnVehicleConfig;
-    private Button btnSubPlan;
-    private Button btnExpense;
-    private Button btnTips;
-    private Button btnShareCSV;
     private TextView tvTerminalLog;
     private ScrollView svTerminal;
 
+    // Sender UI Views
     private TextView tvSenderCommandOutput;
     private ScrollView svSenderCommand;
 
@@ -131,6 +108,7 @@ public class MainActivity extends AppCompatActivity {
     private Location lastSenderLocation;
     private double senderSessionKm = 0.0;
     private String senderTargetIp = "192.168.43.50";
+    private String customSubnetMask = "255.255.255.0";
     private int senderTargetPort = DEFAULT_PORT;
     private long senderPacketSeq = 0L;
     private String senderGpsStatus = "SEARCHING";
@@ -163,7 +141,7 @@ public class MainActivity extends AppCompatActivity {
                 float deltaMeters = lastLocalReceiverLocation.distanceTo(location);
                 if (deltaMeters >= 2.0f) {
                     double deltaKm = deltaMeters / 1000.0;
-                    boolean isAppStarted = "true".equalsIgnoreCase(prefs.getString("isAppStarted", "false"));
+                    boolean isAppStarted = "true".equalsIgnoreCase(prefs.getString("isAppStarted", "true"));
                     boolean isTripStarted = "true".equalsIgnoreCase(prefs.getString("isTripStarted", "false"));
                     double accKm = parseDouble(prefs.getString("accumulatedDistanceKm", "0.0"), 0.0);
                     double dryKm = parseDouble(prefs.getString("dryRunDistanceKm", "0.0"), 0.0);
@@ -181,14 +159,7 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
             lastLocalReceiverLocation = location;
-            appendTerminal(String.format(Locale.US, "INBUILT GPS: %.5f,%.5f | acc %.0fm",
-                    location.getLatitude(), location.getLongitude(), acc));
-            mainHandler.post(() -> {
-                if (tvGpsNavStatus != null) {
-                    tvGpsNavStatus.setText("GPS: " + receiverGpsStatus);
-                }
-                refreshUi();
-            });
+            mainHandler.post(() -> refreshUi());
         }
 
         @Override
@@ -236,6 +207,7 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+        acquireWakeLockSafe();
 
         deviceRole = prefs.getString("deviceRole", MODE_UNSET);
         receiverGpsSource = prefs.getString("receiverGpsSource", GPS_SOURCE_INBUILT);
@@ -244,16 +216,25 @@ public class MainActivity extends AppCompatActivity {
             buildSenderCommandOnlyUi();
             activateRoleRuntime();
         } else if (MODE_RECEIVER.equals(deviceRole)) {
-            bindReceiverFullViews();
-            setupReceiverSpinnersAndButtons();
+            buildCleanMainReceiverUi();
             loadReadOnlyCsvCost();
             activateRoleRuntime();
         } else {
-            bindReceiverFullViews();
-            setupReceiverSpinnersAndButtons();
+            buildCleanMainReceiverUi();
             loadReadOnlyCsvCost();
             promptRoleSelectionDialog();
         }
+    }
+
+    private void acquireWakeLockSafe() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "GarudaYaana:WakeLock");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire(12 * 60 * 60 * 1000L);
+            }
+        } catch (Exception ignored) { }
     }
 
     private void buildSenderCommandOnlyUi() {
@@ -270,7 +251,7 @@ public class MainActivity extends AppCompatActivity {
         header.setText("GARUDAYAANA SENDER TERMINAL");
         header.setTextColor(Color.parseColor("#00E676"));
         header.setTextSize(14f);
-        header.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+        header.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         topRow.addView(header, hLp);
 
@@ -301,75 +282,428 @@ public class MainActivity extends AppCompatActivity {
         tvSenderCommandOutput = new TextView(this);
         tvSenderCommandOutput.setTextColor(Color.parseColor("#00FF00"));
         tvSenderCommandOutput.setTextSize(12f);
-        tvSenderCommandOutput.setTypeface(android.graphics.Typeface.MONOSPACE);
+        tvSenderCommandOutput.setTypeface(Typeface.MONOSPACE);
         svSenderCommand.addView(tvSenderCommandOutput);
 
         root.addView(svSenderCommand, svLp);
         setContentView(root);
     }
 
-    private void bindReceiverFullViews() {
-        try {
-            setContentView(R.layout.activity_main);
+    private void buildCleanMainReceiverUi() {
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(Color.parseColor("#070A0F"));
+        int pad = dp(10);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(pad, pad, pad, pad);
+        sv.addView(root);
+
+        // Top compact status + ADVANCE button
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        tvTopInfo = new TextView(this);
+        tvTopInfo.setTextColor(Color.parseColor("#94A3B8"));
+        tvTopInfo.setTextSize(11f);
+        tvTopInfo.setTypeface(Typeface.MONOSPACE);
+        LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        topBar.addView(tvTopInfo, topLp);
+
+        btnAdvanceMenu = new Button(this);
+        btnAdvanceMenu.setText("ADVANCE");
+        btnAdvanceMenu.setTextSize(11f);
+        btnAdvanceMenu.setBackgroundColor(Color.parseColor("#1E293B"));
+        btnAdvanceMenu.setTextColor(Color.parseColor("#38BDF8"));
+        btnAdvanceMenu.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        btnAdvanceMenu.setOnClickListener(v -> showAdvanceMenuDialog());
+        topBar.addView(btnAdvanceMenu);
+
+        root.addView(topBar);
+
+        // Main Profit / Loss status box (RED when negative/deficit, GREEN when positive/surplus)
+        LinearLayout statusCard = new LinearLayout(this);
+        statusCard.setOrientation(LinearLayout.VERTICAL);
+        statusCard.setBackgroundColor(Color.parseColor("#2A080C"));
+        statusCard.setPadding(dp(12), dp(12), dp(12), dp(12));
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        stLp.setMargins(0, dp(8), 0, 0);
+
+        tvProfitLossStatus = new TextView(this);
+        tvProfitLossStatus.setText("LOSS / DEFICIT: -₹2000");
+        tvProfitLossStatus.setTextColor(Color.parseColor("#FF4D4D"));
+        tvProfitLossStatus.setTextSize(26f);
+        tvProfitLossStatus.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        statusCard.addView(tvProfitLossStatus);
+
+        tvMeterSummary = new TextView(this);
+        tvMeterSummary.setText("INC: ₹0 | COST: ₹0 | AVG/KM: ₹0.00");
+        tvMeterSummary.setTextColor(Color.parseColor("#FCA5A5"));
+        tvMeterSummary.setTextSize(12f);
+        tvMeterSummary.setTypeface(Typeface.MONOSPACE);
+        statusCard.addView(tvMeterSummary);
+
+        tvPlatformBreakdown = new TextView(this);
+        tvPlatformBreakdown.setText("Uber: ₹0 | Rapido: ₹0 | Savari: ₹0 | Direct: ₹0");
+        tvPlatformBreakdown.setTextColor(Color.parseColor("#CBD5E1"));
+        tvPlatformBreakdown.setTextSize(11f);
+        tvPlatformBreakdown.setTypeface(Typeface.MONOSPACE);
+        statusCard.addView(tvPlatformBreakdown);
+
+        root.addView(statusCard, stLp);
+
+        // Daily Income Entry Row: Platform Choice + Total Amount for that Platform + UPDATE
+        LinearLayout incRow = new LinearLayout(this);
+        incRow.setOrientation(LinearLayout.HORIZONTAL);
+        incRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams incLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        incLp.setMargins(0, dp(8), 0, 0);
+
+        spnQuickPlatform = new Spinner(this);
+        ArrayAdapter<String> pAdapter = new ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_item, PLATFORMS);
+        pAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spnQuickPlatform.setAdapter(pAdapter);
+        spnQuickPlatform.setBackgroundColor(Color.parseColor("#1E293B"));
+        LinearLayout.LayoutParams spnLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        incRow.addView(spnQuickPlatform, spnLp);
+
+        etTotalRevenueInput = new EditText(this);
+        etTotalRevenueInput.setHint("Total ₹");
+        etTotalRevenueInput.setHintTextColor(Color.parseColor("#64748B"));
+        etTotalRevenueInput.setTextColor(Color.WHITE);
+        etTotalRevenueInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        etTotalRevenueInput.setTextSize(14f);
+        LinearLayout.LayoutParams etLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        etLp.setMargins(dp(6), 0, dp(6), 0);
+        incRow.addView(etTotalRevenueInput, etLp);
+
+        btnUpdateRevenue = new Button(this);
+        btnUpdateRevenue.setText("UPDATE");
+        btnUpdateRevenue.setBackgroundColor(Color.parseColor("#0284C7"));
+        btnUpdateRevenue.setTextColor(Color.WHITE);
+        btnUpdateRevenue.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        btnUpdateRevenue.setOnClickListener(v -> applyPlatformTotalIncomeUpdate());
+        incRow.addView(btnUpdateRevenue);
+
+        root.addView(incRow, incLp);
+
+        // Command window kept on screen
+        svTerminal = new ScrollView(this);
+        svTerminal.setBackgroundColor(Color.BLACK);
+        svTerminal.setPadding(dp(8), dp(8), dp(8), dp(8));
+        LinearLayout.LayoutParams termLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(190));
+        termLp.setMargins(0, dp(10), 0, 0);
+
+        tvTerminalLog = new TextView(this);
+        tvTerminalLog.setTextColor(Color.parseColor("#00FF00"));
+        tvTerminalLog.setTextSize(11f);
+        tvTerminalLog.setTypeface(Typeface.MONOSPACE);
+        svTerminal.addView(tvTerminalLog);
+
+        root.addView(svTerminal, termLp);
+
+        setContentView(sv);
+        refreshUi();
+    }
+
+    /**
+     * Sets/replaces the selected platform's total income for today (rather than stacking previous
+     * entries for that same platform), sums across all platforms for today's total income, and
+     * immediately recalculates averages, profit/loss, and target gap.
+     */
+    private void applyPlatformTotalIncomeUpdate() {
+        if (etTotalRevenueInput == null) return;
+        String raw = etTotalRevenueInput.getText().toString().trim();
+        if (raw.isEmpty()) return;
+        double platformTotalAmt = Math.max(0.0, parseDouble(raw, 0.0));
+
+        String selectedPlatform = (spnQuickPlatform != null && spnQuickPlatform.getSelectedItem() != null)
+                ? spnQuickPlatform.getSelectedItem().toString()
+                : "Direct";
+
+        prefs.edit()
+                .putString("platform_total_" + selectedPlatform, String.format(Locale.US, "%.2f", platformTotalAmt))
+                .apply();
+
+        double totalTodayIncome = computeTotalPlatformIncome();
+        prefs.edit()
+                .putString("dailyEarningsSum", String.format(Locale.US, "%.2f", totalTodayIncome))
+                .apply();
+
+        etTotalRevenueInput.setText("");
+        appendTerminal(String.format(Locale.US,
+                "SET [%s] TOTAL = ₹%.0f | TODAY ALL INCOME = ₹%.0f",
+                selectedPlatform, platformTotalAmt, totalTodayIncome));
+        refreshUi();
+    }
+
+    private double computeTotalPlatformIncome() {
+        double sum = 0.0;
+        for (String p : PLATFORMS) {
+            sum += parseDouble(prefs.getString("platform_total_" + p, "0.0"), 0.0);
+        }
+        return sum;
+    }
+
+    private String formatPlatformBreakdown() {
+        double u = parseDouble(prefs.getString("platform_total_Uber", "0.0"), 0.0);
+        double r = parseDouble(prefs.getString("platform_total_Rapido", "0.0"), 0.0);
+        double s = parseDouble(prefs.getString("platform_total_Kerala Savari", "0.0"), 0.0);
+        double d = parseDouble(prefs.getString("platform_total_Direct", "0.0"), 0.0);
+        return String.format(Locale.US, "Uber:₹%.0f | Rapido:₹%.0f | Savari:₹%.0f | Direct:₹%.0f",
+                u, r, s, d);
+    }
+
+    private void showAdvanceMenuDialog() {
+        String[] menuItems = {
+                "1. Vehicle Config & Targets (Odo, Cost, Monthly Target, KM)",
+                "2. Switch Role / GPS Source (" + deviceRole + " / " + receiverGpsSource + ")",
+                "3. Target IP & Subnet Mask",
+                "4. Shift Start/Stop & Trip Start/End",
+                "5. Add Today Expense (₹)",
+                "6. Save Day Deficit / Profit to CSV & Reset Day",
+                "7. Share CSV Files (Cost CSV / Daily Ledger CSV)",
+                "8. Exit App"
+        };
+
+        new AlertDialog.Builder(this)
+                .setTitle("ADVANCE MENU")
+                .setItems(menuItems, (dialog, which) -> {
+                    switch (which) {
+                        case 0:
+                            showVehicleConfigDialog();
+                            break;
+                        case 1:
+                            showRoleSwitchDialog();
+                            break;
+                        case 2:
+                            showTargetAndMaskDialog();
+                            break;
+                        case 3:
+                            showShiftAndTripDialog();
+                            break;
+                        case 4:
+                            showSingleValueInputDialog("Add Today Expense (₹)", "0", val -> {
+                                double curExp = parseDouble(prefs.getString("dailySpotExpenses", "0.0"), 0.0);
+                                prefs.edit().putString("dailySpotExpenses",
+                                        String.format(Locale.US, "%.2f", curExp + val)).apply();
+                                refreshUi();
+                            });
+                            break;
+                        case 5:
+                            saveDailyLedgerCsvAndResetDay();
+                            break;
+                        case 6:
+                            showShareCsvChooserDialog();
+                            break;
+                        case 7:
+                            finishAffinity();
+                            break;
+                        default:
+                            break;
+                    }
+                })
+                .show();
+    }
+
+    private void showShiftAndTripDialog() {
+        boolean isAppStarted = "true".equalsIgnoreCase(prefs.getString("isAppStarted", "true"));
+        boolean isTripStarted = "true".equalsIgnoreCase(prefs.getString("isTripStarted", "false"));
+
+        String[] actions = {
+                isAppStarted ? "Stop Shift (Currently RUNNING)" : "Start Shift (Currently STOPPED)",
+                isTripStarted ? "End Trip (Currently ON TRIP)" : "Start Trip (Currently IDLE)"
+        };
+
+        new AlertDialog.Builder(this)
+                .setTitle("Shift & Trip Controls")
+                .setItems(actions, (d, w) -> {
+                    if (w == 0) {
+                        boolean next = !isAppStarted;
+                        prefs.edit().putString("isAppStarted", next ? "true" : "false").apply();
+                        appendTerminal(next ? "Shift STARTED" : "Shift STOPPED");
+                    } else {
+                        boolean nextTrip = !isTripStarted;
+                        prefs.edit().putString("isTripStarted", nextTrip ? "true" : "false").apply();
+                        appendTerminal(nextTrip ? "Trip STARTED" : "Trip ENDED");
+                    }
+                    refreshUi();
+                })
+                .show();
+    }
+
+    private void saveDailyLedgerCsvAndResetDay() {
+        double accKm = parseDouble(prefs.getString("accumulatedDistanceKm", "0.0"), 0.0);
+        double dryKm = parseDouble(prefs.getString("dryRunDistanceKm", "0.0"), 0.0);
+        double shiftKm = accKm + dryKm;
+        double odoBase = parseDouble(prefs.getString("vehicleOdoBaseline", "45000.0"), 45000.0);
+        double liveOdo = odoBase + shiftKm;
+
+        double monthlyTarget = parseDouble(prefs.getString("monthlyIncomeTarget", "45000"), 45000.0);
+        double spotExp = parseDouble(prefs.getString("dailySpotExpenses", "0.0"), 0.0);
+        double earnings = computeTotalPlatformIncome();
+        double dailyGoal = monthlyTarget / 26.0;
+        double runningCost = shiftKm * readOnlyCsvCostPerKm;
+        double totalRequired = dailyGoal + runningCost + spotExp;
+        double netVsTarget = earnings - totalRequired; // negative means deficit/loss
+
+        String dateStr = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date());
+        double u = parseDouble(prefs.getString("platform_total_Uber", "0.0"), 0.0);
+        double r = parseDouble(prefs.getString("platform_total_Rapido", "0.0"), 0.0);
+        double s = parseDouble(prefs.getString("platform_total_Kerala Savari", "0.0"), 0.0);
+        double d = parseDouble(prefs.getString("platform_total_Direct", "0.0"), 0.0);
+
+        File csvOut = getDailyLedgerCsvFile();
+        boolean fileExists = csvOut.exists() && csvOut.length() > 0;
+        String header = "date_time,odo,km,income,run_cost,spot_exp,daily_goal,net_profit_or_deficit,uber,rapido,savari,direct\n";
+        String row = String.format(Locale.US,
+                "%s,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+                dateStr, liveOdo, shiftKm, earnings, runningCost, spotExp, dailyGoal, netVsTarget, u, r, s, d);
+
+        try (FileOutputStream fos = new FileOutputStream(csvOut, true)) {
+            if (!fileExists) {
+                fos.write(header.getBytes(StandardCharsets.UTF_8));
+            }
+            fos.write(row.getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+            appendTerminal(String.format(Locale.US, "SAVED CSV -> %s | Net: %.2f", csvOut.getName(), netVsTarget));
+            Toast.makeText(this, "Saved to " + csvOut.getName(), Toast.LENGTH_LONG).show();
         } catch (Exception e) {
-            ScrollView sv = new ScrollView(this);
-            LinearLayout ll = new LinearLayout(this);
-            ll.setOrientation(LinearLayout.VERTICAL);
-            sv.addView(ll);
-            setContentView(sv);
+            appendTerminal("CSV write err: " + e.getMessage());
+            Toast.makeText(this, "CSV save error", Toast.LENGTH_SHORT).show();
         }
 
-        tvVehicleStatus = findViewById(R.id.tvVehicleStatus);
-        tvGpsNavStatus = findViewById(R.id.tvGpsNavStatus);
-        tvRunningCostPerKm = findViewById(R.id.tvRunningCostPerKm);
-        tvTodayTotalCost = findViewById(R.id.tvTodayTotalCost);
-        tvKmReadDisplay = findViewById(R.id.tvKmReadDisplay);
-        tvCurrentAvg = findViewById(R.id.tvCurrentAvg);
+        // Advance baseline odometer and reset today's counters
+        SharedPreferences.Editor ed = prefs.edit()
+                .putString("vehicleOdoBaseline", String.format(Locale.US, "%.2f", liveOdo))
+                .putString("accumulatedDistanceKm", "0.0")
+                .putString("dryRunDistanceKm", "0.0")
+                .putString("dailyEarningsSum", "0.0")
+                .putString("dailySpotExpenses", "0.0");
+        for (String p : PLATFORMS) {
+            ed.putString("platform_total_" + p, "0.0");
+        }
+        ed.apply();
+        lastRemoteKm = 0.0;
+        refreshUi();
+    }
 
-        spnQuickPlatform = findViewById(R.id.spnQuickPlatform);
-        etTotalRevenueInput = findViewById(R.id.etTotalRevenueInput);
-        btnUpdateRevenue = findViewById(R.id.btnUpdateRevenue);
+    private File getDailyLedgerCsvFile() {
+        File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        if (dl != null && (dl.exists() || dl.mkdirs())) {
+            return new File(dl, DAILY_DEFICIT_CSV_NAME);
+        }
+        return new File(getExternalFilesDir(null), DAILY_DEFICIT_CSV_NAME);
+    }
 
-        tvOdoMeter = findViewById(R.id.tvOdoMeter);
-        tvTotalDist = findViewById(R.id.tvTotalDist);
-        tvMinReqAvg = findViewById(R.id.tvMinReqAvg);
-        tvWaitTime = findViewById(R.id.tvWaitTime);
-        tvDryRun = findViewById(R.id.tvDryRun);
-        tvEarnings = findViewById(R.id.tvEarnings);
-        tvAvgFuelCons = findViewById(R.id.tvAvgFuelCons);
-        tvAvailFuel = findViewById(R.id.tvAvailFuel);
+    private void showShareCsvChooserDialog() {
+        File ledger = getDailyLedgerCsvFile();
+        File costCsv = new File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                READONLY_CSV_NAME);
+        if (!costCsv.exists()) {
+            costCsv = new File(getExternalFilesDir(null), READONLY_CSV_NAME);
+        }
 
-        tvFlashOfferGuide = findViewById(R.id.tvFlashOfferGuide);
-        spnPassDuration = findViewById(R.id.spnPassDuration);
-        etPlatformPassCost = findViewById(R.id.etPlatformPassCost);
-        etTripKmCheck = findViewById(R.id.etTripKmCheck);
-        etFlashFareCheck = findViewById(R.id.etFlashFareCheck);
-        btnCalcPlatformTrip = findViewById(R.id.btnCalcPlatformTrip);
-        tvFlashFareResult = findViewById(R.id.tvFlashFareResult);
-        tvRange1to3 = findViewById(R.id.tvRange1to3);
-        tvRange4to6 = findViewById(R.id.tvRange4to6);
-        tvRange7to10 = findViewById(R.id.tvRange7to10);
+        List<String> labels = new ArrayList<>();
+        final List<File> files = new ArrayList<>();
+        if (ledger.exists()) {
+            labels.add("Daily Profit/Deficit CSV (" + ledger.getName() + ")");
+            files.add(ledger);
+        }
+        if (costCsv.exists()) {
+            labels.add("Vehicle Cost CSV (" + costCsv.getName() + ")");
+            files.add(costCsv);
+        }
 
-        tvPlatformFeasibility = findViewById(R.id.tvPlatformFeasibility);
-        tvLiveNetProfit = findViewById(R.id.tvLiveNetProfit);
-        tvTargetGap = findViewById(R.id.tvTargetGap);
+        if (files.isEmpty()) {
+            Toast.makeText(this, "No CSV files found yet", Toast.LENGTH_SHORT).show();
+            return;
+        }
 
-        btnAppToggle = findViewById(R.id.btnAppToggle);
-        btnTripToggle = findViewById(R.id.btnTripToggle);
-        btnExitApp = findViewById(R.id.btnExitApp);
-        btnVehicleConfig = findViewById(R.id.btnVehicleConfig);
-        btnSubPlan = findViewById(R.id.btnSubPlan);
-        btnExpense = findViewById(R.id.btnExpense);
-        btnTips = findViewById(R.id.btnTips);
-        btnShareCSV = findViewById(R.id.btnShareCSV);
-        tvTerminalLog = findViewById(R.id.tvTerminalLog);
-        svTerminal = findViewById(R.id.svTerminal);
+        new AlertDialog.Builder(this)
+                .setTitle("Share CSV")
+                .setItems(labels.toArray(new String[0]), (d, w) -> shareSingleCsvFile(files.get(w)))
+                .show();
+    }
+
+    private void shareSingleCsvFile(File csvFile) {
+        try {
+            Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", csvFile);
+            Intent intent = new Intent(Intent.ACTION_SEND);
+            intent.setType("text/csv");
+            intent.putExtra(Intent.EXTRA_STREAM, uri);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(intent, "Share CSV"));
+        } catch (Exception e) {
+            Toast.makeText(this, "Share failed", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void refreshUi() {
+        if (MODE_SENDER.equals(deviceRole)) {
+            return;
+        }
+        double accKm = parseDouble(prefs.getString("accumulatedDistanceKm", "0.0"), 0.0);
+        double dryKm = parseDouble(prefs.getString("dryRunDistanceKm", "0.0"), 0.0);
+        double shiftKm = accKm + dryKm;
+
+        double odoBase = parseDouble(prefs.getString("vehicleOdoBaseline", "45000.0"), 45000.0);
+        double liveOdo = odoBase + shiftKm;
+
+        double monthlyTarget = parseDouble(prefs.getString("monthlyIncomeTarget", "45000"), 45000.0);
+        double dailyTargetKm = Math.max(1.0, parseDouble(prefs.getString("dailyTargetKm", "120"), 120.0));
+        double spotExp = parseDouble(prefs.getString("dailySpotExpenses", "0.0"), 0.0);
+        double earnings = computeTotalPlatformIncome();
+
+        double dailyGoal = monthlyTarget / 26.0;
+        double runningCost = shiftKm * readOnlyCsvCostPerKm;
+        double totalNeeded = dailyGoal + runningCost + spotExp;
+        double netProfitOrDeficit = earnings - totalNeeded;
+        double currentAvgPerKm = (shiftKm > 0.01) ? (earnings / shiftKm) : 0.0;
+        double reqRatePerKm = (dailyGoal + runningCost + spotExp) / dailyTargetKm;
+
+        if (tvTopInfo != null) {
+            tvTopInfo.setText(String.format(Locale.US,
+                    "%s | ODO:%.1f | KM:%.2f | Cost:₹%.2f/km",
+                    getDeviceIpAddress(), liveOdo, shiftKm, readOnlyCsvCostPerKm));
+        }
+
+        if (tvProfitLossStatus != null && tvMeterSummary != null && tvPlatformBreakdown != null) {
+            View card = (View) tvProfitLossStatus.getParent();
+            if (netProfitOrDeficit < 0.0) {
+                if (card != null) card.setBackgroundColor(Color.parseColor("#2A080C"));
+                tvProfitLossStatus.setTextColor(Color.parseColor("#FF4D4D"));
+                tvProfitLossStatus.setText(String.format(Locale.US,
+                        "LOSS / DEFICIT: -₹%.0f", Math.ceil(Math.abs(netProfitOrDeficit))));
+                tvMeterSummary.setTextColor(Color.parseColor("#FCA5A5"));
+            } else {
+                if (card != null) card.setBackgroundColor(Color.parseColor("#062814"));
+                tvProfitLossStatus.setTextColor(Color.parseColor("#22C55E"));
+                tvProfitLossStatus.setText(String.format(Locale.US,
+                        "PROFIT / SURPLUS: +₹%.0f", Math.floor(netProfitOrDeficit)));
+                tvMeterSummary.setTextColor(Color.parseColor("#86EFAC"));
+            }
+
+            tvMeterSummary.setText(String.format(Locale.US,
+                    "INC: ₹%.0f | AVG: ₹%.2f/km (REQ: ₹%.2f/km)",
+                    earnings, currentAvgPerKm, reqRatePerKm));
+            tvPlatformBreakdown.setText(formatPlatformBreakdown());
+        }
     }
 
     private void promptRoleSelectionDialog() {
         AlertDialog.Builder builder = new AlertDialog.Builder(this);
         builder.setTitle("Select Device Role");
-        builder.setMessage("Run this device as SENDER (Command-Only GPS Stream) or RECEIVER (Full Display & File/CSV)?");
+        builder.setMessage("Run this device as SENDER (Command-Only GPS Stream) or RECEIVER (Display & CSV)?");
         builder.setCancelable(false);
 
         builder.setPositiveButton("SENDER (GPS)", (dialog, which) -> {
@@ -382,13 +716,13 @@ public class MainActivity extends AppCompatActivity {
         builder.setNegativeButton("RECEIVER (Display)", (dialog, which) -> {
             deviceRole = MODE_RECEIVER;
             prefs.edit().putString("deviceRole", MODE_RECEIVER).apply();
+            buildCleanMainReceiverUi();
+            loadReadOnlyCsvCost();
             promptReceiverGpsSourceDialog();
         });
 
         builder.show();
     }
-
-    private String customSubnetMask = "255.255.255.0";
 
     private void showTargetAndMaskDialog() {
         senderTargetIp = prefs.getString("senderTargetIp", senderTargetIp);
@@ -406,7 +740,7 @@ public class MainActivity extends AppCompatActivity {
         box.addView(tvInfo);
 
         EditText etIp = new EditText(this);
-        etIp.setHint("Target IP (e.g. 10.248.214.1)");
+        etIp.setHint("Target IP (e.g. 10.248.214.86)");
         etIp.setText(senderTargetIp);
         box.addView(etIp);
 
@@ -427,12 +761,8 @@ public class MainActivity extends AppCompatActivity {
                 .setPositiveButton("Save & Apply", (d, w) -> {
                     String ip = etIp.getText().toString().trim();
                     String mask = etMask.getText().toString().trim();
-                    if (isValidIpv4(ip)) {
-                        senderTargetIp = ip;
-                    }
-                    if (isValidIpv4(mask)) {
-                        customSubnetMask = mask;
-                    }
+                    if (isValidIpv4(ip)) senderTargetIp = ip;
+                    if (isValidIpv4(mask)) customSubnetMask = mask;
                     try {
                         senderTargetPort = Integer.parseInt(etPort.getText().toString().trim());
                     } catch (Exception ignored) {
@@ -502,7 +832,6 @@ public class MainActivity extends AppCompatActivity {
         appendTerminal(buildNetworkDetailsSummary(senderTargetPort));
         appendTerminal("DEVICE IP : " + localIp);
         appendTerminal("DEVICE MAC: " + localMac);
-        appendTerminal("DHCP IP   : " + localIp);
         appendTerminal("TGT IP    : " + senderTargetIp + ":" + senderTargetPort);
         appendTerminal("SUBNET    : " + customSubnetMask);
         appendTerminal("GPS STATE : " + senderGpsStatus);
@@ -606,7 +935,6 @@ public class MainActivity extends AppCompatActivity {
             candidates.add(senderTargetIp.trim());
         }
 
-        // 1. Read connected hotspot/Wi-Fi clients from /proc/net/arp if available
         try (BufferedReader br = new BufferedReader(new FileReader("/proc/net/arp"))) {
             String line;
             boolean header = true;
@@ -626,14 +954,13 @@ public class MainActivity extends AppCompatActivity {
             }
         } catch (Exception ignored) { }
 
-        // 2. Derive subnet peers from own IPv4 and target IP using configured Subnet Mask
         String myIp = getDeviceIpAddress();
         String maskToUse = prefs.getString("customSubnetMask", customSubnetMask);
         long maskLong = ipv4ToLong(maskToUse);
         if (maskLong <= 0) maskLong = 0xFFFFFF00L;
 
         String[] seedIps = {myIp, senderTargetIp};
-        String[] commonLastOctets = {"1", "2", "10", "11", "50", "100", "101", "129", "130", "150", "178", "200", "254"};
+        String[] commonLastOctets = {"1", "2", "10", "11", "50", "86", "100", "101", "129", "130", "150", "178", "200", "254"};
         for (String baseIp : seedIps) {
             long ipL = ipv4ToLong(baseIp);
             if (ipL >= 0) {
@@ -651,8 +978,7 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
-        // 3. Fallback common Android hotspot IPs
-        String[] defaultHotspotIps = {"192.168.43.50", "192.168.43.500", "172.20.10.1"};
+        String[] defaultHotspotIps = {"192.168.43.50", "172.20.10.1"};
         for (String hIp : defaultHotspotIps) {
             if (!hIp.equals(myIp) && !candidates.contains(hIp)) {
                 candidates.add(hIp);
@@ -800,7 +1126,7 @@ public class MainActivity extends AppCompatActivity {
             double deltaKm = (incomingKm >= lastRemoteKm) ? (incomingKm - lastRemoteKm) : incomingKm;
             lastRemoteKm = incomingKm;
 
-            boolean isAppStarted = "true".equalsIgnoreCase(prefs.getString("isAppStarted", "false"));
+            boolean isAppStarted = "true".equalsIgnoreCase(prefs.getString("isAppStarted", "true"));
             boolean isTripStarted = "true".equalsIgnoreCase(prefs.getString("isTripStarted", "false"));
 
             double accKm = parseDouble(prefs.getString("accumulatedDistanceKm", "0.0"), 0.0);
@@ -823,12 +1149,7 @@ public class MainActivity extends AppCompatActivity {
                     "RX #%d [SRC_IP:%s / REMOTE:%s :%d] GPS:%s | %.5f,%.5f | km:%.3f | spd:%.1f",
                     seq, reportedSenderIp, remoteIp, DEFAULT_PORT, (hasFix ? "YES" : "NO-FIX"), lat, lon, incomingKm, spd));
 
-            mainHandler.post(() -> {
-                if (tvGpsNavStatus != null) {
-                    tvGpsNavStatus.setText("RX: " + receiverGpsStatus + " (" + remoteIp + ")");
-                }
-                refreshUi();
-            });
+            mainHandler.post(() -> refreshUi());
         } catch (Exception ignored) { }
     }
 
@@ -870,94 +1191,6 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void setupReceiverSpinnersAndButtons() {
-        if (spnQuickPlatform != null) {
-            String[] platforms = {"Uber", "Rapido", "Kerala Savari", "Direct"};
-            ArrayAdapter<String> pAdapter = new ArrayAdapter<>(
-                    this, android.R.layout.simple_spinner_item, platforms);
-            pAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-            spnQuickPlatform.setAdapter(pAdapter);
-        }
-
-        if (spnPassDuration != null) {
-            String[] packs = {"4H Pack", "6H Pack", "8H Pack", "24H Pack"};
-            ArrayAdapter<String> dAdapter = new ArrayAdapter<>(
-                    this, android.R.layout.simple_spinner_item, packs);
-            dAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-            spnPassDuration.setAdapter(dAdapter);
-        }
-
-        if (btnAppToggle != null) {
-            btnAppToggle.setOnClickListener(v -> {
-                boolean active = "true".equalsIgnoreCase(prefs.getString("isAppStarted", "false"));
-                prefs.edit().putString("isAppStarted", active ? "false" : "true").apply();
-                appendTerminal(active ? "Shift STOPPED" : "Shift STARTED");
-                refreshUi();
-            });
-        }
-
-        if (btnTripToggle != null) {
-            btnTripToggle.setOnClickListener(v -> {
-                boolean onTrip = "true".equalsIgnoreCase(prefs.getString("isTripStarted", "false"));
-                prefs.edit().putString("isTripStarted", onTrip ? "false" : "true").apply();
-                appendTerminal(onTrip ? "Trip ENDED" : "Trip STARTED");
-                refreshUi();
-            });
-        }
-
-        if (btnUpdateRevenue != null) {
-            btnUpdateRevenue.setOnClickListener(v -> {
-                if (etTotalRevenueInput == null) return;
-                double addAmt = parseDouble(etTotalRevenueInput.getText().toString(), 0.0);
-                double curEarn = parseDouble(prefs.getString("dailyEarningsSum", "0.0"), 0.0);
-                prefs.edit().putString("dailyEarningsSum",
-                        String.format(Locale.US, "%.2f", curEarn + addAmt)).apply();
-                etTotalRevenueInput.setText("");
-                refreshUi();
-            });
-        }
-
-        if (btnExpense != null) {
-            btnExpense.setOnClickListener(v -> showSingleValueInputDialog("Add Today Expense (₹)",
-                    "0", val -> {
-                        double curExp = parseDouble(prefs.getString("dailySpotExpenses", "0.0"), 0.0);
-                        prefs.edit().putString("dailySpotExpenses",
-                                String.format(Locale.US, "%.2f", curExp + val)).apply();
-                        refreshUi();
-                    }));
-        }
-
-        if (btnTips != null) {
-            btnTips.setOnClickListener(v -> showSingleValueInputDialog("Add Tip / Bonus (₹)",
-                    "0", val -> {
-                        double curEarn = parseDouble(prefs.getString("dailyEarningsSum", "0.0"), 0.0);
-                        prefs.edit().putString("dailyEarningsSum",
-                                String.format(Locale.US, "%.2f", curEarn + val)).apply();
-                        refreshUi();
-                    }));
-        }
-
-        if (btnVehicleConfig != null) {
-            btnVehicleConfig.setOnClickListener(v -> showVehicleConfigDialog());
-        }
-
-        if (btnSubPlan != null) {
-            btnSubPlan.setOnClickListener(v -> showRoleSwitchDialog());
-        }
-
-        if (btnCalcPlatformTrip != null) {
-            btnCalcPlatformTrip.setOnClickListener(v -> refreshUi());
-        }
-
-        if (btnShareCSV != null) {
-            btnShareCSV.setOnClickListener(v -> shareReadOnlyCsvIfExists());
-        }
-
-        if (btnExitApp != null) {
-            btnExitApp.setOnClickListener(v -> finishAffinity());
-        }
-    }
-
     private void showRoleSwitchDialog() {
         new AlertDialog.Builder(this)
                 .setTitle("Switch Role / GPS Source")
@@ -972,12 +1205,11 @@ public class MainActivity extends AppCompatActivity {
                     stopSenderUpdatesSafe();
                     deviceRole = MODE_RECEIVER;
                     prefs.edit().putString("deviceRole", MODE_RECEIVER).apply();
-                    bindReceiverFullViews();
-                    setupReceiverSpinnersAndButtons();
+                    buildCleanMainReceiverUi();
                     loadReadOnlyCsvCost();
                     promptReceiverGpsSourceDialog();
                 })
-                .setNeutralButton("Edit TGT IP / Mask", (d, w) -> showTargetAndMaskDialog())
+                .setNeutralButton("Receiver GPS Source", (d, w) -> promptReceiverGpsSourceDialog())
                 .show();
     }
 
@@ -992,12 +1224,6 @@ public class MainActivity extends AppCompatActivity {
         etOdo.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         etOdo.setText(prefs.getString("vehicleOdoBaseline", "45000.0"));
         box.addView(etOdo);
-
-        EditText etVehCost = new EditText(this);
-        etVehCost.setHint("Vehicle Cost (₹)");
-        etVehCost.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
-        etVehCost.setText(prefs.getString("vehicleCostAmount", "850000"));
-        box.addView(etVehCost);
 
         EditText etMonthlyTarget = new EditText(this);
         etMonthlyTarget.setHint("Monthly Income Target (₹)");
@@ -1017,7 +1243,6 @@ public class MainActivity extends AppCompatActivity {
                 .setPositiveButton("Save", (d, w) -> {
                     prefs.edit()
                             .putString("vehicleOdoBaseline", etOdo.getText().toString().trim())
-                            .putString("vehicleCostAmount", etVehCost.getText().toString().trim())
                             .putString("monthlyIncomeTarget", etMonthlyTarget.getText().toString().trim())
                             .putString("dailyTargetKm", etDailyKmTarget.getText().toString().trim())
                             .apply();
@@ -1043,112 +1268,6 @@ public class MainActivity extends AppCompatActivity {
                 .setNegativeButton("Cancel", null)
                 .show();
     }
-
-    private void shareReadOnlyCsvIfExists() {
-        File csvFile = new File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                READONLY_CSV_NAME);
-        if (!csvFile.exists()) {
-            csvFile = new File(getExternalFilesDir(null), READONLY_CSV_NAME);
-        }
-        if (!csvFile.exists()) {
-            Toast.makeText(this, "CSV not found (read-only)", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        try {
-            Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", csvFile);
-            Intent intent = new Intent(Intent.ACTION_SEND);
-            intent.setType("text/csv");
-            intent.putExtra(Intent.EXTRA_STREAM, uri);
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(Intent.createChooser(intent, "Share CSV"));
-        } catch (Exception e) {
-            Toast.makeText(this, "Share failed", Toast.LENGTH_SHORT).show();
-        }
-    }
-
-    private void refreshUi() {
-        if (MODE_SENDER.equals(deviceRole)) {
-            return;
-        }
-        double accKm = parseDouble(prefs.getString("accumulatedDistanceKm", "0.0"), 0.0);
-        double dryKm = parseDouble(prefs.getString("dryRunDistanceKm", "0.0"), 0.0);
-        double shiftKm = accKm + dryKm;
-
-        double odoBase = parseDouble(prefs.getString("vehicleOdoBaseline", "45000.0"), 45000.0);
-        double liveOdo = odoBase + shiftKm;
-
-        double vehicleCost = parseDouble(prefs.getString("vehicleCostAmount", "850000"), 850000.0);
-        double monthlyTarget = parseDouble(prefs.getString("monthlyIncomeTarget", "45000"), 45000.0);
-        double dailyTargetKm = Math.max(1.0, parseDouble(prefs.getString("dailyTargetKm", "120"), 120.0));
-        double spotExp = parseDouble(prefs.getString("dailySpotExpenses", "0.0"), 0.0);
-        double earnings = parseDouble(prefs.getString("dailyEarningsSum", "0.0"), 0.0);
-
-        double dailyIncomeGoal = monthlyTarget / 26.0;
-        double incomePerKm = dailyIncomeGoal / dailyTargetKm;
-        double rateWithIncome = readOnlyCsvCostPerKm + incomePerKm;
-        double todayCumulativeCost = shiftKm * readOnlyCsvCostPerKm;
-
-        String ipNow = getDeviceIpAddress();
-        if (tvVehicleStatus != null) {
-            tvVehicleStatus.setText("RX [" + receiverGpsSource + "] IP:" + ipNow + " | VEH:₹" + String.format(Locale.US, "%.0f", vehicleCost));
-        }
-        if (tvRunningCostPerKm != null) {
-            tvRunningCostPerKm.setText(String.format(Locale.US,
-                    "COST: ₹%.2f/km | GOAL: ₹%.2f/km", readOnlyCsvCostPerKm, rateWithIncome));
-        }
-        if (tvTodayTotalCost != null) {
-            tvTodayTotalCost.setText(String.format(Locale.US,
-                    "TODAY COST: ₹%.2f", todayCumulativeCost));
-        }
-        if (tvKmReadDisplay != null) {
-            tvKmReadDisplay.setText(String.format(Locale.US,
-                    "KM: %.2f | ODO: %.1f", shiftKm, liveOdo));
-        }
-        if (tvCurrentAvg != null) {
-            tvCurrentAvg.setText(String.format(Locale.US,
-                    "Goal/km: ₹%.2f", rateWithIncome));
-        }
-
-        if (tvOdoMeter != null) tvOdoMeter.setText(String.format(Locale.US, "Odo: %.1f", liveOdo));
-        if (tvTotalDist != null) tvTotalDist.setText(String.format(Locale.US, "Km: %.2f", shiftKm));
-        if (tvMinReqAvg != null) tvMinReqAvg.setText(String.format(Locale.US, "Run Cost: ₹%.2f", todayCumulativeCost));
-        if (tvDryRun != null) tvDryRun.setText(String.format(Locale.US, "Dry: %.1f", dryKm));
-        if (tvEarnings != null) tvEarnings.setText(String.format(Locale.US, "Inc: ₹%.0f", earnings));
-        if (tvAvgFuelCons != null) tvAvgFuelCons.setText(String.format(Locale.US, "CSV Cost: ₹%.2f/km", readOnlyCsvCostPerKm));
-        if (tvAvailFuel != null) tvAvailFuel.setText(String.format(Locale.US, "Spot Exp: ₹%.0f", spotExp));
-
-        double packCost = etPlatformPassCost != null ? parseDouble(etPlatformPassCost.getText().toString(), 0.0) : 0.0;
-        double tripKm = etTripKmCheck != null ? parseDouble(etTripKmCheck.getText().toString(), 0.0) : 0.0;
-        double fareVal = etFlashFareCheck != null ? parseDouble(etFlashFareCheck.getText().toString(), 0.0) : 0.0;
-
-        if (tvFlashOfferGuide != null) {
-            tvFlashOfferGuide.setText(String.format(Locale.US,
-                    "ACTUAL: ₹%.2f/km | WITH INCOME: ₹%.2f/km | TODAY TOTAL: ₹%.2f",
-                    readOnlyCsvCostPerKm, rateWithIncome, todayCumulativeCost));
-        }
-
-        if (tvFlashFareResult != null) {
-            double estTripCost = tripKm * readOnlyCsvCostPerKm;
-            double estNet = fareVal - estTripCost - packCost;
-            tvFlashFareResult.setText(String.format(Locale.US,
-                    "Trip Cost: ₹%.1f | Net (after cost & pack): ₹%.1f", estTripCost, estNet));
-        }
-
-        if (tvRange1to3 != null) {
-            tvRange1to3.setText(String.format(Locale.US, "1-3 km\nCost: ₹%.0f-%.0f",
-                    1 * rateWithIncome, 3 * rateWithIncome));
-        }
-        if (tvRange4to6 != null) {
-            tvRange4to6.setText(String.format(Locale.US, "4-6 km\nCost: ₹%.0f-%.0f",
-                    4 * rateWithIncome, 6 * rateWithIncome));
-        }
-        if (tvRange7to10 != null) {
-            tvRange7to10.setText(String.format(Locale.US, "7-10 km\nCost: ₹%.0f-%.0f",
-                    7 * rateWithIncome, 10 * rateWithIncome));
-        }
-    }
-
 
     private String prefixLengthToSubnetMask(int prefixLen) {
         if (prefixLen < 0 || prefixLen > 32) return "255.255.255.0";
@@ -1183,7 +1302,6 @@ public class MainActivity extends AppCompatActivity {
         if (ipLong < 0) return "192.168.43.1";
         long mask = (prefixLen <= 0 || prefixLen >= 32) ? 0xFFFFFF00L : ((-1L) << (32 - prefixLen)) & 0xFFFFFFFFL;
         long netStart = ipLong & mask;
-        // Common gateway is network + 1 (or .1 in 192.168.43.x)
         long gw = netStart + 1L;
         if (gw == ipLong) {
             gw = netStart + 254L;
@@ -1372,6 +1490,11 @@ public class MainActivity extends AppCompatActivity {
         try {
             if (receiverServerSocket != null) receiverServerSocket.close();
         } catch (Exception ignored) { }
+        if (wakeLock != null && wakeLock.isHeld()) {
+            try {
+                wakeLock.release();
+            } catch (Exception ignored) { }
+        }
         senderExecutor.shutdownNow();
         receiverExecutor.shutdownNow();
         super.onDestroy();
