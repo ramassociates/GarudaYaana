@@ -49,14 +49,19 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -81,7 +86,6 @@ public class MainActivity extends AppCompatActivity {
     private static final int DEFAULT_PORT = 8085;
     private static final long SEND_INTERVAL_MS = 1500L;
     private static final int REQ_LOCATION_PERM = 3001;
-    private static final int REQ_NOTIF_PERM = 3002;
 
     private static final String TEMPLATE_FILE_NAME = "garuda_yana_TEMPLATE.csv";
     private static final String DEMO_CAR_FILE_NAME = "garuda_yana_KL01DEMO01.csv";
@@ -175,37 +179,19 @@ public class MainActivity extends AppCompatActivity {
 
     // Network & GPS State
     private LocationManager locationManager;
+    private Location lastSenderLocation;
     private double senderSessionKm = 0.0;
     private float latestSpeedKmh = 0.0f;
     private String senderTargetIp = "192.168.43.50";
     private String customSubnetMask = "255.255.255.0";
     private int senderTargetPort = DEFAULT_PORT;
+    private long senderPacketSeq = 0L;
     private String senderGpsStatus = "SEARCHING";
-    private boolean isSenderTelemetryReceiverRegistered = false;
+    private volatile boolean isHandshakeSynced = false;
+    private long lastAutoScanMs = 0L;
+    private final ExecutorService senderExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-
-    private final BroadcastReceiver senderTelemetryReceiver = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context context, Intent intent) {
-            if (intent == null || !GpsSenderService.ACTION_SENDER_TELEMETRY.equals(intent.getAction())) {
-                return;
-            }
-            senderSessionKm = intent.getDoubleExtra(GpsSenderService.EXTRA_TOTAL_KM, senderSessionKm);
-            latestSpeedKmh = intent.getFloatExtra(GpsSenderService.EXTRA_SPEED_KMH, latestSpeedKmh);
-            String gpsState = intent.getStringExtra(GpsSenderService.EXTRA_GPS_STATUS);
-            if (gpsState != null && !gpsState.isEmpty()) {
-                senderGpsStatus = gpsState;
-            }
-            String tgtIp = intent.getStringExtra(GpsSenderService.EXTRA_TARGET_IP);
-            if (tgtIp != null && !tgtIp.isEmpty()) {
-                senderTargetIp = tgtIp;
-            }
-            String logLine = intent.getStringExtra(GpsSenderService.EXTRA_LOG_LINE);
-            if (logLine != null && !logLine.isEmpty()) {
-                appendTerminal(logLine);
-            }
-        }
-    };
+    private Runnable senderLoopRunnable;
 
     private String receiverGpsSource = GPS_SOURCE_INBUILT;
     private Location lastLocalReceiverLocation;
@@ -321,6 +307,107 @@ public class MainActivity extends AppCompatActivity {
         }
     };
 
+    private final LocationListener senderLocationListener = new LocationListener() {
+        @Override
+        public void onLocationChanged(@NonNull Location location) {
+            float acc = location.hasAccuracy() ? location.getAccuracy() : 999f;
+            senderGpsStatus = String.format(Locale.US, "LOCKED (±%.0fm)", acc);
+            if (location.hasSpeed()) {
+                latestSpeedKmh = Math.max(0.0f, location.getSpeed() * 3.6f);
+            }
+
+            if (lastSenderLocation != null && acc <= 50f) {
+                float deltaMeters = lastSenderLocation.distanceTo(location);
+                if (deltaMeters >= 2.0f) {
+                    senderSessionKm += (deltaMeters / 1000.0);
+                }
+            }
+            lastSenderLocation = location;
+            appendTerminal(String.format(Locale.US, "GPS LOCK: %.5f,%.5f | spd %.1fkm/h | dist %.3fkm",
+                    location.getLatitude(), location.getLongitude(), latestSpeedKmh, senderSessionKm));
+        }
+
+        @Override
+        public void onProviderEnabled(@NonNull String provider) {
+            senderGpsStatus = "SEARCHING";
+            appendTerminal("GPS provider enabled");
+        }
+
+        @Override
+        public void onProviderDisabled(@NonNull String provider) {
+            senderGpsStatus = "DISABLED";
+            appendTerminal("GPS provider disabled");
+        }
+    };
+
+    private final BroadcastReceiver serviceBroadcastReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || intent.getAction() == null) return;
+            String action = intent.getAction();
+            if (GarudaForegroundService.BROADCAST_LOG.equals(action)) {
+                String line = intent.getStringExtra("log_line");
+                if (line != null) {
+                    appendRawTerminalLine(line);
+                }
+            } else if (GarudaForegroundService.BROADCAST_TELEMETRY.equals(action)) {
+                latestSpeedKmh = intent.getFloatExtra("speed_kmh", latestSpeedKmh);
+                String gpsSt = intent.getStringExtra("gps_status");
+                if (gpsSt != null && !gpsSt.isEmpty()) {
+                    receiverGpsStatus = gpsSt;
+                    if (tvGpsNavStatus != null) {
+                        tvGpsNavStatus.setText("GPS: " + receiverGpsStatus);
+                    }
+                }
+                refreshUi();
+            }
+        }
+    };
+
+    private boolean isServiceReceiverRegistered = false;
+
+    private void registerServiceReceiversSafe() {
+        if (isServiceReceiverRegistered) return;
+        try {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(GarudaForegroundService.BROADCAST_LOG);
+            filter.addAction(GarudaForegroundService.BROADCAST_TELEMETRY);
+            ContextCompat.registerReceiver(this, serviceBroadcastReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+            isServiceReceiverRegistered = true;
+        } catch (Exception ignored) { }
+    }
+
+    private void unregisterServiceReceiversSafe() {
+        if (!isServiceReceiverRegistered) return;
+        try {
+            unregisterReceiver(serviceBroadcastReceiver);
+        } catch (Exception ignored) { }
+        isServiceReceiverRegistered = false;
+    }
+
+    private void startOrSyncForegroundService() {
+        try {
+            Intent svc = new Intent(this, GarudaForegroundService.class);
+            svc.setAction(GarudaForegroundService.ACTION_START_OR_UPDATE);
+            ContextCompat.startForegroundService(this, svc);
+        } catch (Exception e) {
+            appendTerminal("FG Service start err: " + e.getMessage());
+        }
+    }
+
+    private void promptIgnoreBatteryOptimizationsIfNeeded() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                    Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                    intent.setData(Uri.parse("package:" + getPackageName()));
+                    startActivity(intent);
+                }
+            }
+        } catch (Exception ignored) { }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -328,6 +415,7 @@ public class MainActivity extends AppCompatActivity {
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         acquireWakeLockSafe();
 
+        registerServiceReceiversSafe();
         ensureDemoAndTemplateCsvFilesExist();
         loadSelectedVehicleProfileFromCsv();
 
@@ -380,9 +468,9 @@ public class MainActivity extends AppCompatActivity {
         topRow.setOrientation(LinearLayout.HORIZONTAL);
 
         TextView header = new TextView(this);
-        header.setText("GARUDAYAANA SENDER TERMINAL (FG SVC)");
+        header.setText("GARUDAYAANA SENDER TERMINAL");
         header.setTextColor(Color.parseColor("#00E676"));
-        header.setTextSize(13f);
+        header.setTextSize(14f);
         header.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         topRow.addView(header, hLp);
@@ -429,6 +517,7 @@ public class MainActivity extends AppCompatActivity {
         outerRoot.setOrientation(LinearLayout.VERTICAL);
         outerRoot.setBackgroundColor(Color.parseColor("#070A0F"));
 
+        // 1. Top / Main Large Single-Line Screen-Filling Readout Panel (Keeps blue accent & large fonts)
         LinearLayout bigSingleLinePanel = new LinearLayout(this);
         bigSingleLinePanel.setOrientation(LinearLayout.VERTICAL);
         bigSingleLinePanel.setBackgroundColor(Color.parseColor("#0B192C"));
@@ -462,10 +551,12 @@ public class MainActivity extends AppCompatActivity {
 
         outerRoot.addView(bigSingleLinePanel, bigPanelLp);
 
+        // 2. Collapsible Full Menu Container (Hidden by default until SHOW is clicked)
         llCollapsibleFullMenu = new LinearLayout(this);
         llCollapsibleFullMenu.setOrientation(LinearLayout.VERTICAL);
         llCollapsibleFullMenu.setVisibility(isFullMenuVisible ? View.VISIBLE : View.GONE);
 
+        // Profit / Surplus vs Loss / Deficit Card inside the collapsible drawer
         LinearLayout statusCard = new LinearLayout(this);
         statusCard.setOrientation(LinearLayout.VERTICAL);
         statusCard.setBackgroundColor(Color.parseColor("#2A080C"));
@@ -497,6 +588,7 @@ public class MainActivity extends AppCompatActivity {
 
         llCollapsibleFullMenu.addView(statusCard, cardLp);
 
+        // Extra Quick Action Bar inside the collapsible drawer (Save Day CSV + Target IP/Mask)
         LinearLayout extraActionsRow = new LinearLayout(this);
         extraActionsRow.setOrientation(LinearLayout.HORIZONTAL);
         extraActionsRow.setPadding(dp(8), dp(2), dp(8), dp(4));
@@ -523,6 +615,7 @@ public class MainActivity extends AppCompatActivity {
 
         llCollapsibleFullMenu.addView(extraActionsRow);
 
+        // Inflate the ENTIRE original R.layout.activity_main inside the collapsible container
         View legacyFullLayout = null;
         try {
             legacyFullLayout = getLayoutInflater().inflate(R.layout.activity_main, llCollapsibleFullMenu, false);
@@ -540,6 +633,7 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         outerRoot.addView(collapsibleScroll, collScrollLp);
 
+        // 3. Bottom Centered Compact Details Bar (including SHOW/HIDE button)
         LinearLayout bottomCompactCenteredStrip = new LinearLayout(this);
         bottomCompactCenteredStrip.setOrientation(LinearLayout.HORIZONTAL);
         bottomCompactCenteredStrip.setGravity(Gravity.CENTER);
@@ -579,6 +673,7 @@ public class MainActivity extends AppCompatActivity {
         outerRoot.addView(bottomCompactCenteredStrip, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        // 4. Always-Visible Running Command Window at the Very Bottom (Stays visible even when HIDE is active)
         svAlwaysLiveCommand = new ScrollView(this);
         svAlwaysLiveCommand.setBackgroundColor(Color.BLACK);
         svAlwaysLiveCommand.setPadding(dp(8), dp(4), dp(8), dp(6));
@@ -722,7 +817,11 @@ public class MainActivity extends AppCompatActivity {
         if (btnExitApp != null) {
             btnExitApp.setOnClickListener(v -> {
                 saveAdvancedProfileToCSV();
-                stopSenderServiceSafe();
+                try {
+                    Intent stopSvc = new Intent(this, GarudaForegroundService.class);
+                    stopSvc.setAction(GarudaForegroundService.ACTION_STOP);
+                    startService(stopSvc);
+                } catch (Exception ignored) { }
                 finishAffinity();
             });
         }
@@ -1762,6 +1861,7 @@ public class MainActivity extends AppCompatActivity {
 
         String ipNow = getDeviceIpAddress();
 
+        // Large Single-Line Readouts filling screen width cleanly with large fonts
         if (tvBigSingleLinePrimary != null) {
             tvBigSingleLinePrimary.setText(String.format(Locale.US,
                     "SPD:%.0fkm/h | KM:%.2f | ODO:%.1f",
@@ -1773,12 +1873,14 @@ public class MainActivity extends AppCompatActivity {
                     currentAvgPerKm, liveReqCostPerKm, earnings));
         }
 
+        // Bottom Centered Compact Details Strip (includes SHOW/HIDE button)
         if (tvBottomCompactInfo != null) {
             tvBottomCompactInfo.setText(String.format(Locale.US,
                     "%s | IP:%s | FIX:₹%.0f/d",
                     regNumber, ipNow, idleStandingCost));
         }
 
+        // Profit / Loss Card inside Show/Hide drawer
         if (tvProfitLossStatus != null && tvMeterSummary != null && tvPlatformBreakdown != null) {
             View card = (View) tvProfitLossStatus.getParent();
             if (netProfitOrDeficit < 0.0) {
@@ -1801,6 +1903,7 @@ public class MainActivity extends AppCompatActivity {
             tvPlatformBreakdown.setText(formatPlatformBreakdown());
         }
 
+        // Full Reinstated Views from activity_main.xml
         if (tvVehicleStatus != null) {
             tvVehicleStatus.setText(String.format(Locale.US,
                     "%s [%s] | RX:%s IP:%s | IdleFix:₹%.0f/d",
@@ -1869,12 +1972,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // =========================================================================================
-    // 8. DUAL-DEVICE ROLE, FOREGROUND SENDER SERVICE, GPS & NETWORKING
+    // 8. DUAL-DEVICE ROLE, AUTO-HANDSHAKE, GPS & NETWORKING
     // =========================================================================================
     private void promptRoleSelectionDialog() {
         AlertDialog.Builder builder = new AlertDialog.Builder(this);
         builder.setTitle("Select Device Role");
-        builder.setMessage("Run this device as SENDER (Foreground GPS Service) or RECEIVER (Full Display & Garuda CSV)?");
+        builder.setMessage("Run this device as SENDER (Command-Only GPS Stream) or RECEIVER (Full Display & Garuda CSV)?");
         builder.setCancelable(false);
 
         builder.setPositiveButton("SENDER (GPS)", (dialog, which) -> {
@@ -1897,14 +2000,14 @@ public class MainActivity extends AppCompatActivity {
         new AlertDialog.Builder(this)
                 .setTitle("Switch Role / GPS Source")
                 .setMessage("Role: " + deviceRole + "\nIP: " + getDeviceIpAddress() + "\nMAC: " + getDeviceMacAddress())
-                .setPositiveButton("Use as SENDER (FG Service)", (d, w) -> {
+                .setPositiveButton("Use as SENDER (Cmd Only)", (d, w) -> {
                     deviceRole = MODE_SENDER;
                     prefs.edit().putString("deviceRole", MODE_SENDER).apply();
                     buildSenderCommandOnlyUi();
                     activateRoleRuntime();
                 })
                 .setNegativeButton("Use as RECEIVER", (d, w) -> {
-                    stopSenderServiceSafe();
+                    stopSenderUpdatesSafe();
                     deviceRole = MODE_RECEIVER;
                     prefs.edit().putString("deviceRole", MODE_RECEIVER).apply();
                     buildReceiverUiWithShowHideWrapper();
@@ -1962,6 +2065,7 @@ public class MainActivity extends AppCompatActivity {
                     } catch (Exception ignored) {
                         senderTargetPort = DEFAULT_PORT;
                     }
+                    isHandshakeSynced = false;
                     prefs.edit()
                             .putString("senderTargetIp", senderTargetIp)
                             .putString("customSubnetMask", customSubnetMask)
@@ -1996,35 +2100,34 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void activateRoleRuntime() {
+        stopSenderUpdatesSafe();
+        stopReceiverLocalGpsSafe();
+        requestLocationPermissions();
+        promptIgnoreBatteryOptimizationsIfNeeded();
+
         if (MODE_SENDER.equals(deviceRole)) {
-            stopReceiverLocalGpsSafe();
-            startSenderMode();
+            String savedIp = prefs.getString("senderTargetIp", senderTargetIp);
+            if ("192.168.43.1".equals(savedIp)) {
+                savedIp = "192.168.43.50";
+                prefs.edit().putString("senderTargetIp", savedIp).apply();
+            }
+            senderTargetIp = savedIp;
+            senderTargetPort = prefs.getInt("senderTargetPort", DEFAULT_PORT);
+            customSubnetMask = prefs.getString("customSubnetMask", "255.255.255.0");
+
+            appendTerminal("=== SENDER FOREGROUND SERVICE STARTING ===");
+            appendTerminal(buildNetworkDetailsSummary(senderTargetPort));
+            appendTerminal("DEVICE IP : " + getDeviceIpAddress());
+            appendTerminal("TGT IP    : " + senderTargetIp + ":" + senderTargetPort);
+            startOrSyncForegroundService();
         } else {
-            stopSenderServiceSafe();
-            startReceiverMode();
+            appendTerminal("=== RECEIVER FOREGROUND SERVICE [" + regNumber + "] ===");
+            appendTerminal(buildNetworkDetailsSummary(DEFAULT_PORT));
+            appendTerminal("DEVICE IP : " + getDeviceIpAddress() + ":" + DEFAULT_PORT);
+            appendTerminal("GPS MODE  : " + receiverGpsSource);
+            startOrSyncForegroundService();
             refreshUi();
         }
-    }
-
-    private void registerSenderTelemetryReceiverSafe() {
-        if (isSenderTelemetryReceiverRegistered) return;
-        try {
-            IntentFilter filter = new IntentFilter(GpsSenderService.ACTION_SENDER_TELEMETRY);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(senderTelemetryReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                registerReceiver(senderTelemetryReceiver, filter);
-            }
-            isSenderTelemetryReceiverRegistered = true;
-        } catch (Exception ignored) { }
-    }
-
-    private void unregisterSenderTelemetryReceiverSafe() {
-        if (!isSenderTelemetryReceiverRegistered) return;
-        try {
-            unregisterReceiver(senderTelemetryReceiver);
-        } catch (Exception ignored) { }
-        isSenderTelemetryReceiverRegistered = false;
     }
 
     private void startSenderMode() {
@@ -2036,36 +2139,35 @@ public class MainActivity extends AppCompatActivity {
         senderTargetIp = savedIp;
         senderTargetPort = prefs.getInt("senderTargetPort", DEFAULT_PORT);
         customSubnetMask = prefs.getString("customSubnetMask", "255.255.255.0");
+        isHandshakeSynced = false;
+        lastAutoScanMs = 0L;
 
-        registerSenderTelemetryReceiverSafe();
-        requestLocationPermissions();
-        requestNotificationPermissionIfNeeded();
+        String localIp = getDeviceIpAddress();
+        String localMac = getDeviceMacAddress();
 
-        appendTerminal("=== STARTING FOREGROUND SENDER SERVICE ===");
+        appendTerminal("=== SENDER AUTO-HANDSHAKE STARTED ===");
         appendTerminal(buildNetworkDetailsSummary(senderTargetPort));
+        appendTerminal("DEVICE IP : " + localIp);
+        appendTerminal("DEVICE MAC: " + localMac);
+        appendTerminal("TGT IP    : " + senderTargetIp + ":" + senderTargetPort);
+        appendTerminal("SUBNET    : " + customSubnetMask);
+        appendTerminal("GPS STATE : " + senderGpsStatus);
 
-        Intent svcIntent = new Intent(this, GpsSenderService.class);
-        svcIntent.setAction(GpsSenderService.ACTION_START_SENDER);
-        svcIntent.putExtra(GpsSenderService.EXTRA_TARGET_IP, senderTargetIp);
-        svcIntent.putExtra(GpsSenderService.EXTRA_SUBNET_MASK, customSubnetMask);
-        svcIntent.putExtra(GpsSenderService.EXTRA_TARGET_PORT, senderTargetPort);
-        svcIntent.putExtra(GpsSenderService.EXTRA_SEND_INTERVAL_MS, SEND_INTERVAL_MS);
+        requestLocationPermissions();
+        startLocationUpdatesSafe();
 
-        try {
-            ContextCompat.startForegroundService(this, svcIntent);
-        } catch (Exception e) {
-            appendTerminal("FG service start err: " + e.getMessage());
+        if (senderLoopRunnable != null) {
+            mainHandler.removeCallbacks(senderLoopRunnable);
         }
-    }
-
-    private void stopSenderServiceSafe() {
-        unregisterSenderTelemetryReceiverSafe();
-        try {
-            Intent stopIntent = new Intent(this, GpsSenderService.class);
-            stopIntent.setAction(GpsSenderService.ACTION_STOP_SENDER);
-            startService(stopIntent);
-            stopService(new Intent(this, GpsSenderService.class));
-        } catch (Exception ignored) { }
+        senderLoopRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (!MODE_SENDER.equals(deviceRole)) return;
+                postLocationToReceiverAsync(lastSenderLocation, senderSessionKm);
+                mainHandler.postDelayed(this, SEND_INTERVAL_MS);
+            }
+        };
+        mainHandler.post(senderLoopRunnable);
     }
 
     private void startReceiverMode() {
@@ -2144,6 +2246,64 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    private List<String> buildAutoHandshakeCandidates() {
+        List<String> candidates = new ArrayList<>();
+        if (senderTargetIp != null && !senderTargetIp.trim().isEmpty()) {
+            candidates.add(senderTargetIp.trim());
+        }
+
+        try (BufferedReader br = new BufferedReader(new FileReader("/proc/net/arp"))) {
+            String line;
+            boolean header = true;
+            while ((line = br.readLine()) != null) {
+                if (header) {
+                    header = false;
+                    continue;
+                }
+                String[] parts = line.trim().split("\\s+");
+                if (parts.length >= 4) {
+                    String arpIp = parts[0].trim();
+                    String flags = parts[2].trim();
+                    if (!"0x0".equals(flags) && isValidIpv4(arpIp) && !candidates.contains(arpIp)) {
+                        candidates.add(arpIp);
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+
+        String myIp = getDeviceIpAddress();
+        String maskToUse = prefs.getString("customSubnetMask", customSubnetMask);
+        long maskLong = ipv4ToLong(maskToUse);
+        if (maskLong <= 0) maskLong = 0xFFFFFF00L;
+
+        String[] seedIps = {myIp, senderTargetIp};
+        String[] commonLastOctets = {"1", "2", "10", "11", "50", "86", "100", "101", "129", "130", "150", "178", "200", "254"};
+        for (String baseIp : seedIps) {
+            long ipL = ipv4ToLong(baseIp);
+            if (ipL >= 0) {
+                long netStart = ipL & maskLong;
+                for (String last : commonLastOctets) {
+                    try {
+                        int hostOffset = Integer.parseInt(last);
+                        long candLong = netStart | (hostOffset & (~maskLong & 0xFFFFFFFFL));
+                        String peer = longToIpv4(candLong);
+                        if (!peer.equals(myIp) && !candidates.contains(peer)) {
+                            candidates.add(peer);
+                        }
+                    } catch (Exception ignored) { }
+                }
+            }
+        }
+
+        String[] defaultHotspotIps = {"192.168.43.50", "172.20.10.1"};
+        for (String hIp : defaultHotspotIps) {
+            if (!hIp.equals(myIp) && !candidates.contains(hIp)) {
+                candidates.add(hIp);
+            }
+        }
+        return candidates;
+    }
+
     private boolean isValidIpv4(String ip) {
         if (ip == null || ip.isEmpty() || "0.0.0.0".equals(ip) || "127.0.0.1".equals(ip)) {
             return false;
@@ -2159,6 +2319,106 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private void sendUdpHandshakeBeacon(String senderIp, int port) {
+        try (DatagramSocket udp = new DatagramSocket()) {
+            udp.setBroadcast(true);
+            String msg = "GARUDAYAANA_HANDSHAKE|SENDER_IP=" + senderIp + "|PORT=" + port;
+            byte[] buf = msg.getBytes(StandardCharsets.UTF_8);
+            DatagramPacket packet = new DatagramPacket(
+                    buf, buf.length, InetAddress.getByName("255.255.255.255"), port);
+            udp.send(packet);
+        } catch (Exception ignored) { }
+    }
+
+    private int tryPostToHost(String hostIp, int port, byte[] rawPayload, int timeoutMs) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL("http://" + hostIp + ":" + port + "/gps");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            conn.setFixedLengthStreamingMode(rawPayload.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(rawPayload);
+            }
+            return conn.getResponseCode();
+        } catch (Exception e) {
+            return -1;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void postLocationToReceiverAsync(Location loc, double distKm) {
+        senderExecutor.execute(() -> {
+            senderPacketSeq++;
+            final long seq = senderPacketSeq;
+            final String myIp = getDeviceIpAddress();
+            final double lat = (loc != null) ? loc.getLatitude() : 0.0;
+            final double lon = (loc != null) ? loc.getLongitude() : 0.0;
+            final float spd = (loc != null) ? (loc.getSpeed() * 3.6f) : 0.0f;
+            final boolean hasFix = (loc != null);
+
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("seq", seq);
+                payload.put("ts", System.currentTimeMillis());
+                payload.put("sender_ip", myIp);
+                payload.put("total_km", distKm);
+                payload.put("lat", lat);
+                payload.put("lon", lon);
+                payload.put("speed_kmh", spd);
+                payload.put("gps_fix", hasFix);
+
+                byte[] raw = payload.toString().getBytes(StandardCharsets.UTF_8);
+
+                int code = tryPostToHost(senderTargetIp, senderTargetPort, raw, 1100);
+                if (code >= 200 && code < 300) {
+                    if (!isHandshakeSynced) {
+                        isHandshakeSynced = true;
+                        appendTerminal("AUTO-HANDSHAKE SYNCED -> " + senderTargetIp + ":" + senderTargetPort);
+                    }
+                    appendTerminal(String.format(Locale.US,
+                            "TX #%d [CONN OK -> %s] GPS:%s | %.5f,%.5f | km:%.3f | spd:%.1f",
+                            seq, senderTargetIp, (hasFix ? "YES" : "NO-FIX"), lat, lon, distKm, spd));
+                    return;
+                }
+
+                long now = System.currentTimeMillis();
+                if (!isHandshakeSynced || (now - lastAutoScanMs) >= 3000L) {
+                    lastAutoScanMs = now;
+                    sendUdpHandshakeBeacon(myIp, senderTargetPort);
+                    List<String> candidates = buildAutoHandshakeCandidates();
+                    for (String candIp : candidates) {
+                        if (candIp.equals(senderTargetIp)) continue;
+                        int candCode = tryPostToHost(candIp, senderTargetPort, raw, 450);
+                        if (candCode >= 200 && candCode < 300) {
+                            senderTargetIp = candIp;
+                            isHandshakeSynced = true;
+                            prefs.edit().putString("senderTargetIp", senderTargetIp).apply();
+                            appendTerminal("AUTO-SYNC FOUND RECEIVER -> " + senderTargetIp + ":" + senderTargetPort);
+                            appendTerminal(String.format(Locale.US,
+                                    "TX #%d [CONN OK -> %s] GPS:%s | %.5f,%.5f | km:%.3f | spd:%.1f",
+                                    seq, senderTargetIp, (hasFix ? "YES" : "NO-FIX"), lat, lon, distKm, spd));
+                            return;
+                        }
+                    }
+                }
+
+                isHandshakeSynced = false;
+                appendTerminal(String.format(Locale.US,
+                        "TX #%d [SCANNING / NO CONN -> %s:%d] GPS:%s | km:%.3f",
+                        seq, senderTargetIp, senderTargetPort,
+                        (hasFix ? "YES" : "NO-FIX"), distKm));
+            } catch (Exception e) {
+                appendTerminal("TX err: " + e.getMessage());
+            }
+        });
     }
 
     private void processIncomingLocationPayload(String rawJson, String remoteIp) {
@@ -2346,19 +2606,50 @@ public class MainActivity extends AppCompatActivity {
                 != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.ACCESS_COARSE_LOCATION);
         }
-        if (!needed.isEmpty()) {
-            ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), REQ_LOCATION_PERM);
-        }
-    }
-
-    private void requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ActivityCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(
-                        this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF_PERM);
+                needed.add(Manifest.permission.POST_NOTIFICATIONS);
             }
         }
+        if (!needed.isEmpty()) {
+            ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), REQ_LOCATION_PERM);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                    != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this,
+                        new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, REQ_LOCATION_PERM + 1);
+            }
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_LOCATION_PERM) {
+            startOrSyncForegroundService();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    ActivityCompat.requestPermissions(this,
+                            new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, REQ_LOCATION_PERM + 1);
+                }
+            }
+        } else if (requestCode == REQ_LOCATION_PERM + 1) {
+            startOrSyncForegroundService();
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startLocationUpdatesSafe() {
+        if (locationManager == null) return;
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        try {
+            locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 1.0f, senderLocationListener);
+        } catch (Exception ignored) { }
     }
 
     @SuppressLint("MissingPermission")
@@ -2382,6 +2673,17 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void stopSenderUpdatesSafe() {
+        if (senderLoopRunnable != null) {
+            mainHandler.removeCallbacks(senderLoopRunnable);
+        }
+        if (locationManager != null) {
+            try {
+                locationManager.removeUpdates(senderLocationListener);
+            } catch (Exception ignored) { }
+        }
+    }
+
     private interface DoubleCallback {
         void onValue(double val);
     }
@@ -2401,7 +2703,10 @@ public class MainActivity extends AppCompatActivity {
 
     private void appendTerminal(String msg) {
         String ts = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
-        final String line = ts + " " + msg + "\n";
+        appendRawTerminalLine(ts + " " + msg + "\n");
+    }
+
+    private void appendRawTerminalLine(final String line) {
         mainHandler.post(() -> {
             if (MODE_SENDER.equals(deviceRole) && tvSenderCommandOutput != null) {
                 if (tvSenderCommandOutput.getText().length() > 12000) {
@@ -2446,8 +2751,9 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        unregisterServiceReceiversSafe();
         dismissActiveDialogSafely();
-        unregisterSenderTelemetryReceiverSafe();
+        stopSenderUpdatesSafe();
         stopReceiverLocalGpsSafe();
         isReceiverServerRunning = false;
         try {
@@ -2458,6 +2764,7 @@ public class MainActivity extends AppCompatActivity {
                 wakeLock.release();
             } catch (Exception ignored) { }
         }
+        senderExecutor.shutdownNow();
         receiverExecutor.shutdownNow();
         super.onDestroy();
     }
