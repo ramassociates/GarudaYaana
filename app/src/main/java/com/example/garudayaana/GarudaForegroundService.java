@@ -342,17 +342,12 @@ public class GarudaForegroundService extends Service {
 
                         processIncomingLocationPayload(body.toString(), remoteIp);
 
-                        String jsonOk = "{"ok":true,"rx_ip":"" + getDeviceIpAddress() + ""}";
+                        String jsonOk = "{\"ok\":true,\"rx_ip\":\"" + getDeviceIpAddress() + "\"}";
                         byte[] bytes = jsonOk.getBytes(StandardCharsets.UTF_8);
-                        String resp = "HTTP/1.1 200 OK
-"
-                                + "Content-Type: application/json
-"
-                                + "Content-Length: " + bytes.length + "
-"
-                                + "Connection: close
-
-"
+                        String resp = "HTTP/1.1 200 OK\r\n"
+                                + "Content-Type: application/json\r\n"
+                                + "Content-Length: " + bytes.length + "\r\n"
+                                + "Connection: close\r\n\r\n"
                                 + jsonOk;
                         OutputStream os = client.getOutputStream();
                         os.write(resp.getBytes(StandardCharsets.UTF_8));
@@ -606,8 +601,7 @@ public class GarudaForegroundService extends Service {
 
     private void emitLog(String msg) {
         String ts = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
-        String line = ts + " " + msg + "
-";
+        String line = ts + " " + msg + "\n";
         Intent i = new Intent(BROADCAST_LOG);
         i.setPackage(getPackageName());
         i.putExtra("log_line", line);
