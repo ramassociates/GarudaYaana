@@ -49,7 +49,6 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.FileReader;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.Inet4Address;
@@ -954,8 +953,7 @@ public class MainActivity extends AppCompatActivity {
         etTargetKmDay.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
 
         TextView tvHdr = new TextView(this);
-        tvHdr.setText("
-Add-On Fixed Expenses (EMI, Service, Mobile, Permit):");
+        tvHdr.setText("\nAdd-On Fixed Expenses (EMI, Service, Mobile, Permit):");
         tvHdr.setTextColor(Color.parseColor("#38BDF8"));
         tvHdr.setPadding(0, dp(8), 0, dp(4));
         mainContainer.addView(tvHdr);
@@ -1111,18 +1109,15 @@ Add-On Fixed Expenses (EMI, Service, Mobile, Permit):");
     }
 
     private String getCsvHeaderLine() {
-        return "RegNumber,VehicleName,VehicleType,Ownership,FuelCap,FuelType,FuelRate,ExShowroom,VehicleOdoBaseline,MaxRangeKm,BalanceInHand,InsAmt,InsExp,TaxAmt,TaxExp,PolAmt,PolExp,DepPct,BatDate,FuelMarker,AppsList,SerializedExpenses,TyreCount,TyreUnitPrice,TyreLifeKm,DailyNetTarget
-";
+        return "RegNumber,VehicleName,VehicleType,Ownership,FuelCap,FuelType,FuelRate,ExShowroom,VehicleOdoBaseline,MaxRangeKm,BalanceInHand,InsAmt,InsExp,TaxAmt,TaxExp,PolAmt,PolExp,DepPct,BatDate,FuelMarker,AppsList,SerializedExpenses,TyreCount,TyreUnitPrice,TyreLifeKm,DailyNetTarget\n";
     }
 
     private String getDemo1CsvRow() {
-        return "KL01DEMO01,Demo WagonR CNG,Cab-CNG,Commercial,9.0,CNG,92.0,750000.0,45000.0,210.0,5000.0,24000.0,31/12/2027,8000.0,31/12/2027,500.0,30/06/2027,10,01/01/2026,45000.0,UBER;RAPIDO;KERALA SAVARI;DIRECT,Cab EMI#14500.0#Monthly|Mobile & Data#600.0#Monthly|Routine Service#1500.0#Monthly,5,5500.0,30000.0,2000.0
-";
+        return "KL01DEMO01,Demo WagonR CNG,Cab-CNG,Commercial,9.0,CNG,92.0,750000.0,45000.0,210.0,5000.0,24000.0,31/12/2027,8000.0,31/12/2027,500.0,30/06/2027,10,01/01/2026,45000.0,UBER;RAPIDO;KERALA SAVARI;DIRECT,Cab EMI#14500.0#Monthly|Mobile & Data#600.0#Monthly|Routine Service#1500.0#Monthly,5,5500.0,30000.0,2000.0\n";
     }
 
     private String getDemo2CsvRow() {
-        return "KL01DEMO02,Demo Bajaj Auto CNG,Auto-CNG,Commercial,4.5,CNG,92.0,285000.0,18000.0,145.0,2500.0,8500.0,31/12/2027,2400.0,31/12/2027,300.0,30/06/2027,10,01/01/2026,18000.0,UBER;RAPIDO;KERALA SAVARI;DIRECT,Auto EMI#6800.0#Monthly|Mobile & Data#400.0#Monthly|Oil & Service#800.0#Monthly,4,2200.0,22000.0,1200.0
-";
+        return "KL01DEMO02,Demo Bajaj Auto CNG,Auto-CNG,Commercial,4.5,CNG,92.0,285000.0,18000.0,145.0,2500.0,8500.0,31/12/2027,2400.0,31/12/2027,300.0,30/06/2027,10,01/01/2026,18000.0,UBER;RAPIDO;KERALA SAVARI;DIRECT,Auto EMI#6800.0#Monthly|Mobile & Data#400.0#Monthly|Oil & Service#800.0#Monthly,4,2200.0,22000.0,1200.0\n";
     }
 
     private void writeDemoCsvFile(File targetFile, String row) {
@@ -1252,8 +1247,7 @@ Add-On Fixed Expenses (EMI, Service, Mobile, Permit):");
         csv.append(tyreCount).append(",")
                 .append(tyreUnitPrice).append(",")
                 .append(tyreReplacementKm).append(",")
-                .append(dailyNetIncomeGoal).append("
-");
+                .append(dailyNetIncomeGoal).append("\n");
 
         try (FileOutputStream fos = new FileOutputStream(targetFile, false)) {
             fos.write(csv.toString().getBytes(StandardCharsets.UTF_8));
@@ -1300,7 +1294,7 @@ Add-On Fixed Expenses (EMI, Service, Mobile, Permit):");
                     if (tokens.length >= 22) {
                         String rawExpenses = tokens[21].trim();
                         if (!rawExpenses.equals("EMPTY") && !rawExpenses.isEmpty()) {
-                            for (String item : rawExpenses.split("\|")) {
+                            for (String item : rawExpenses.split("\\|")) {
                                 String[] sub = item.split("#");
                                 if (sub.length >= 3) {
                                     expenseFleetList.add(new CustomExpense(sub[0], parseDouble(sub[1], 0.0), sub[2]));
@@ -1654,11 +1648,9 @@ Add-On Fixed Expenses (EMI, Service, Mobile, Permit):");
 
         File csvOut = getDailyLedgerCsvFile();
         boolean fileExists = csvOut.exists() && csvOut.length() > 0;
-        String header = "date_time,vehicle_reg,odo,km,income,idle_fixed_cost,var_run_cost,spot_exp,daily_goal,net_profit_or_deficit,uber,rapido,savari,direct
-";
+        String header = "date_time,vehicle_reg,odo,km,income,idle_fixed_cost,var_run_cost,spot_exp,daily_goal,net_profit_or_deficit,uber,rapido,savari,direct\n";
         String row = String.format(Locale.US,
-                "%s,%s,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f
-",
+                "%s,%s,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
                 dateStr, regNumber, liveOdo, shiftKm, earnings, idleStandingCost, varRunCost, spotExp, dailyNetIncomeGoal, netVsTarget, u, r, s, d);
 
         try (FileOutputStream fos = new FileOutputStream(csvOut, true)) {
@@ -1857,18 +1849,15 @@ Add-On Fixed Expenses (EMI, Service, Mobile, Permit):");
         }
 
         if (tvRange1to3 != null) {
-            tvRange1to3.setText(String.format(Locale.US, "1-3 km
-Req: ₹%.0f-%.0f",
+            tvRange1to3.setText(String.format(Locale.US, "1-3 km\nReq: ₹%.0f-%.0f",
                     1 * liveReqCostPerKm, 3 * liveReqCostPerKm));
         }
         if (tvRange4to6 != null) {
-            tvRange4to6.setText(String.format(Locale.US, "4-6 km
-Req: ₹%.0f-%.0f",
+            tvRange4to6.setText(String.format(Locale.US, "4-6 km\nReq: ₹%.0f-%.0f",
                     4 * liveReqCostPerKm, 6 * liveReqCostPerKm));
         }
         if (tvRange7to10 != null) {
-            tvRange7to10.setText(String.format(Locale.US, "7-10 km
-Req: ₹%.0f-%.0f",
+            tvRange7to10.setText(String.format(Locale.US, "7-10 km\nReq: ₹%.0f-%.0f",
                     7 * liveReqCostPerKm, 10 * liveReqCostPerKm));
         }
         if (tvLiveNetProfit != null) {
@@ -1907,9 +1896,7 @@ Req: ₹%.0f-%.0f",
     private void showRoleSwitchDialog() {
         new AlertDialog.Builder(this)
                 .setTitle("Switch Role / GPS Source")
-                .setMessage("Role: " + deviceRole + "
-IP: " + getDeviceIpAddress() + "
-MAC: " + getDeviceMacAddress())
+                .setMessage("Role: " + deviceRole + "\nIP: " + getDeviceIpAddress() + "\nMAC: " + getDeviceMacAddress())
                 .setPositiveButton("Use as SENDER (FG Service)", (d, w) -> {
                     deviceRole = MODE_SENDER;
                     prefs.edit().putString("deviceRole", MODE_SENDER).apply();
@@ -2139,17 +2126,12 @@ MAC: " + getDeviceMacAddress())
 
                         processIncomingLocationPayload(body.toString(), remoteIp);
 
-                        String jsonOk = "{"ok":true,"rx_ip":"" + getDeviceIpAddress() + ""}";
+                        String jsonOk = "{\"ok\":true,\"rx_ip\":\"" + getDeviceIpAddress() + "\"}";
                         byte[] bytes = jsonOk.getBytes(StandardCharsets.UTF_8);
-                        String resp = "HTTP/1.1 200 OK
-"
-                                + "Content-Type: application/json
-"
-                                + "Content-Length: " + bytes.length + "
-"
-                                + "Connection: close
-
-"
+                        String resp = "HTTP/1.1 200 OK\r\n"
+                                + "Content-Type: application/json\r\n"
+                                + "Content-Length: " + bytes.length + "\r\n"
+                                + "Connection: close\r\n\r\n"
                                 + jsonOk;
                         OutputStream os = client.getOutputStream();
                         os.write(resp.getBytes(StandardCharsets.UTF_8));
@@ -2166,7 +2148,7 @@ MAC: " + getDeviceMacAddress())
         if (ip == null || ip.isEmpty() || "0.0.0.0".equals(ip) || "127.0.0.1".equals(ip)) {
             return false;
         }
-        String[] octets = ip.split("\.");
+        String[] octets = ip.split("\\.");
         if (octets.length != 4) return false;
         try {
             for (String o : octets) {
@@ -2243,7 +2225,7 @@ MAC: " + getDeviceMacAddress())
 
     private long ipv4ToLong(String ip) {
         try {
-            String[] parts = ip.split("\.");
+            String[] parts = ip.split("\\.");
             if (parts.length != 4) return -1L;
             long val = 0L;
             for (String p : parts) {
