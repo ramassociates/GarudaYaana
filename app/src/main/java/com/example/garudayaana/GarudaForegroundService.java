@@ -515,7 +515,7 @@ public class GarudaForegroundService extends Service {
                     header = false;
                     continue;
                 }
-                String[] parts = line.trim().split("\s+");
+                String[] parts = line.trim().split("\\s+");
                 if (parts.length >= 4) {
                     String arpIp = parts[0].trim();
                     String flags = parts[2].trim();
@@ -660,7 +660,7 @@ public class GarudaForegroundService extends Service {
 
     private boolean isValidIpv4(String ip) {
         if (ip == null || ip.isEmpty() || "0.0.0.0".equals(ip) || "127.0.0.1".equals(ip)) return false;
-        String[] octets = ip.split("\.");
+        String[] octets = ip.split("\\.");
         if (octets.length != 4) return false;
         try {
             for (String o : octets) {
@@ -675,7 +675,7 @@ public class GarudaForegroundService extends Service {
 
     private long ipv4ToLong(String ip) {
         try {
-            String[] parts = ip.split("\.");
+            String[] parts = ip.split("\\.");
             if (parts.length != 4) return -1L;
             long val = 0L;
             for (String p : parts) {
